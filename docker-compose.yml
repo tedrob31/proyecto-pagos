@@ -1,0 +1,38 @@
+services:
+  web-dashboard:
+    image: ghcr.io/tedrob31/proyecto-pagos-web:latest
+    container_name: yapecontrol-web
+    restart: unless-stopped
+    environment:
+      - NEXT_PUBLIC_SUPABASE_URL=${NEXT_PUBLIC_SUPABASE_URL}
+      - NEXT_PUBLIC_SUPABASE_ANON_KEY=${NEXT_PUBLIC_SUPABASE_ANON_KEY}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+    networks:
+      - r4tlabsnet
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.yapecontrol.rule=Host(`${APP_DOMAIN}`)"
+      - "traefik.http.routers.yapecontrol.entrypoints=websecure"
+      - "traefik.http.routers.yapecontrol.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.services.yapecontrol.loadbalancer.server.port=3000"
+      - "traefik.docker.network=r4tlabsnet"
+
+  whatsapp-worker:
+    image: ghcr.io/tedrob31/proyecto-pagos-whatsapp:latest
+    container_name: yapecontrol-whatsapp
+    restart: unless-stopped
+    environment:
+      - SUPABASE_URL=${NEXT_PUBLIC_SUPABASE_URL}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+      - WA_AUTH_DIR=/app/auth_info
+    volumes:
+      - wa_auth_data:/app/auth_info
+
+volumes:
+  wa_auth_data:
+
+networks:
+  r4tlabsnet:
+    external: true
