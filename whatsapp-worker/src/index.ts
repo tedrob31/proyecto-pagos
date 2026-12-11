@@ -11,6 +11,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import { createClient } from '@supabase/supabase-js';
 import { analyzeVoucherImage } from './vision.js';
+import { extractPeruPhone } from './phone.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -72,6 +73,21 @@ function unwrapImageMessage(msg: WAMessage) {
   if (m.ephemeralMessage?.message?.imageMessage) return m.ephemeralMessage.message.imageMessage;
   if (m.viewOnceMessage?.message?.imageMessage) return m.viewOnceMessage.message.imageMessage;
   if (m.viewOnceMessageV2?.message?.imageMessage) return m.viewOnceMessageV2.message.imageMessage;
+  return null;
+}
+
+function unwrapTextMessage(msg: WAMessage): { text: string; quotedStanzaId: string | null } | null {
+  const raw = msg.message?.ephemeralMessage?.message || msg.message;
+  if (!raw) return null;
+  if (raw.conversation) {
+    return { text: raw.conversation, quotedStanzaId: null };
+  }
+  if (raw.extendedTextMessage?.text) {
+    return {
+      text: raw.extendedTextMessage.text,
+      quotedStanzaId: raw.extendedTextMessage.contextInfo?.stanzaId || null,
+    };
+  }
   return null;
 }
 
@@ -144,13 +160,73 @@ async function startWhatsAppWorker() {
         const waMessageId = msg.key.id;
         if (!remoteJid || !waMessageId || !remoteJid.endsWith('@g.us')) continue;
 
-        const imageMsg = unwrapImageMessage(msg);
-        if (!imageMsg) continue;
-
         const groupCfg = await getGroupConfig(remoteJid);
         if (!groupCfg || !groupCfg.is_active) continue;
 
-        logger.info({ group: groupCfg.name, waMessageId }, 'Imagen detectada en grupo autorizado');
+        const senderPhone = (msg.key.participant || '').split('@')[0] || null;
+        const imageMsg = unwrapImageMessage(msg);
+
+        // Si es mensaje de texto separado (despues de la foto o respondiendo a la foto) con celular de 9 digitos
+        if (!imageMsg) {
+          const textInfo = unwrapTextMessage(msg);
+          if (!textInfo) continue;
+
+          const detectedPhone = extractPeruPhone(textInfo.text);
+          if (!detectedPhone) continue;
+
+          let updatedVoucherId: string | null = null;
+
+          // 1. Si respondio citando un voucher especifico
+          if (textInfo.quotedStanzaId) {
+            const { data: updated } = await supabase
+              .from('vouchers')
+              .update({ customer_phone: detectedPhone })
+              .eq('wa_message_id', textInfo.quotedStanzaId)
+              .select('id')
+              .maybeSingle();
+            updatedVoucherId = updated?.id || null;
+          }
+
+          // 2. Si lo envio justo despues (ultimos 5 minutos) sin citar en el mismo grupo
+          if (!updatedVoucherId) {
+            const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+            let query = supabase
+              .from('vouchers')
+              .select('id')
+              .eq('group_id', groupCfg.id)
+              .is('customer_phone', null)
+              .neq('status', 'discarded')
+              .gte('created_at', fiveMinAgo)
+              .order('created_at', { ascending: false })
+              .limit(1);
+
+            if (senderPhone) {
+              query = query.eq('wa_sender_phone', senderPhone);
+            }
+
+            const { data: recentVoucher } = await query.maybeSingle();
+            if (recentVoucher?.id) {
+              await supabase
+                .from('vouchers')
+                .update({ customer_phone: detectedPhone })
+                .eq('id', recentVoucher.id);
+              updatedVoucherId = recentVoucher.id;
+            }
+          }
+
+          if (updatedVoucherId) {
+            logger.info(
+              { group: groupCfg.name, voucherId: updatedVoucherId, customerPhone: detectedPhone },
+              'Celular de cliente vinculado al voucher reciente'
+            );
+          }
+          continue;
+        }
+
+        const rawCaption = imageMsg.caption?.trim() || null;
+        const customerPhone = extractPeruPhone(rawCaption);
+
+        logger.info({ group: groupCfg.name, waMessageId, customerPhone }, 'Imagen detectada en grupo autorizado');
 
         const buffer = (await downloadMediaMessage(
           msg,
@@ -175,7 +251,6 @@ async function startWhatsAppWorker() {
         }
 
         const { parsed, raw } = await analyzeVoucherImage(buffer, mimeType);
-        const senderPhone = (msg.key.participant || '').split('@')[0] || null;
 
         const { data: inserted, error: insertErr } = await supabase
           .from('vouchers')
@@ -184,6 +259,8 @@ async function startWhatsAppWorker() {
             wa_message_id: waMessageId,
             wa_sender_phone: senderPhone,
             wa_sender_name: msg.pushName || null,
+            customer_phone: customerPhone,
+            raw_caption: rawCaption,
             image_path: imagePath,
             image_sha256: imageSha256,
             is_voucher: parsed.is_voucher,

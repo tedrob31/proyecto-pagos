@@ -9,8 +9,10 @@ import {
   CheckCircle2,
   Eye,
   LogOut,
+  Phone,
   Plus,
   RefreshCw,
+  Search,
   Settings,
   Smartphone,
   Upload,
@@ -50,8 +52,11 @@ interface YapePayment {
 
 interface Voucher {
   id: string;
+  group_id: string | null;
   wa_sender_name: string | null;
   wa_sender_phone: string | null;
+  customer_phone: string | null;
+  raw_caption: string | null;
   image_path: string;
   origin_wallet: string | null;
   amount: number | null;
@@ -63,6 +68,13 @@ interface Voucher {
   match_method: string | null;
   matched_payment_id: string | null;
   created_at: string;
+}
+
+function normalizePeruPhone(input: string): string | null {
+  const match = input.match(/(?<!\d)(?:\+?51[\s.\-()]*)?(9(?:[\s.\-]*\d){8})(?!\d)/);
+  if (!match) return null;
+  const digits = match[1].replace(/\D/g, '');
+  return /^9\d{8}$/.test(digits) ? digits : null;
 }
 
 interface Expense {
@@ -132,10 +144,22 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   // Filtros y modales
   const [yapeSearch, setYapeSearch] = useState('');
   const [voucherFilter, setVoucherFilter] = useState<string>('all');
+  const [voucherSearch, setVoucherSearch] = useState('');
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [matchingVoucher, setMatchingVoucher] = useState<Voucher | null>(null);
   const [selectedPaymentId, setSelectedPaymentId] = useState<string>('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  // Modal Voucher Manual
+  const [showManualVoucherModal, setShowManualVoucherModal] = useState(false);
+  const [mvPhone, setMvPhone] = useState('');
+  const [mvWallet, setMvWallet] = useState<'YAPE' | 'PLIN' | 'BCP' | 'BBVA' | 'INTERBANK' | 'SCOTIABANK' | 'OTRO'>('YAPE');
+  const [mvAmount, setMvAmount] = useState('');
+  const [mvSender, setMvSender] = useState('');
+  const [mvSecCode, setMvSecCode] = useState('');
+  const [mvOpNum, setMvOpNum] = useState('');
+  const [mvFile, setMvFile] = useState<File | null>(null);
+  const [mvSaving, setMvSaving] = useState(false);
 
   // Form egresos
   const [expAmount, setExpAmount] = useState('');
@@ -371,6 +395,117 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     fetchAll();
   }
 
+  async function handleEditVoucherPhone(v: Voucher) {
+    const raw = window.prompt(
+      'Ingresa el celular del cliente (9 dígitos, ej: 954670291 o +51 954 670 291):',
+      v.customer_phone || ''
+    );
+    if (raw === null) return;
+    const trimmed = raw.trim();
+    const cleaned = trimmed ? normalizePeruPhone(trimmed) : null;
+    if (trimmed && !cleaned) {
+      setStatusMsg('Número inválido. Ingresa un celular peruano de 9 dígitos (inicia con 9).');
+      return;
+    }
+    const { error } = await supabase
+      .from('vouchers')
+      .update({ customer_phone: cleaned })
+      .eq('id', v.id);
+    if (error) setStatusMsg(`Error actualizando celular: ${error.message}`);
+    else {
+      setStatusMsg(cleaned ? `Celular ${cleaned} vinculado al voucher.` : 'Celular removido del voucher.');
+      fetchAll();
+    }
+  }
+
+  async function handleCreateManualVoucher(e: React.FormEvent) {
+    e.preventDefault();
+    const amount = Number.parseFloat(mvAmount);
+    if (!Number.isFinite(amount) || amount <= 0) return;
+
+    const cleanedPhone = mvPhone.trim() ? normalizePeruPhone(mvPhone.trim()) : null;
+    if (mvPhone.trim() && !cleanedPhone) {
+      setStatusMsg('El celular ingresado no es un número peruano válido de 9 dígitos.');
+      return;
+    }
+
+    setMvSaving(true);
+    try {
+      let imagePath = '';
+      let imageSha256 = `manual_${crypto.randomUUID()}`;
+
+      if (mvFile) {
+        const buffer = await mvFile.arrayBuffer();
+        const hashBuf = await crypto.subtle.digest('SHA-256', buffer);
+        imageSha256 = Array.from(new Uint8Array(hashBuf))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+
+        const ext = mvFile.name.split('.').pop() || 'jpg';
+        imagePath = `manual/${todayStr}/${Date.now()}.${ext}`;
+        const { error: upErr } = await supabase.storage.from('vouchers').upload(imagePath, mvFile);
+        if (upErr) {
+          setStatusMsg(`Error subiendo imagen del voucher: ${upErr.message}`);
+          setMvSaving(false);
+          return;
+        }
+      }
+
+      const { data: inserted, error: insErr } = await supabase
+        .from('vouchers')
+        .insert({
+          wa_message_id: `manual_${crypto.randomUUID()}`,
+          wa_sender_name: profile.full_name || profile.email || 'Ingreso Manual',
+          customer_phone: cleanedPhone,
+          image_path: imagePath,
+          image_sha256: imageSha256,
+          is_voucher: true,
+          origin_wallet: mvWallet,
+          amount: Number(amount.toFixed(2)),
+          sender_name: mvSender.trim() || null,
+          security_code: mvSecCode.trim() || null,
+          operation_number: mvOpNum.trim() || null,
+          voucher_datetime: new Date().toISOString(),
+          ai_confidence: 1.0,
+        })
+        .select('id')
+        .single();
+
+      if (insErr || !inserted) {
+        setStatusMsg(`Error registrando voucher manual: ${insErr?.message}`);
+        setMvSaving(false);
+        return;
+      }
+
+      const { data: rec } = await supabase.rpc('reconcile_voucher', { p_voucher_id: inserted.id });
+      const recStatus = (rec as { status?: string } | null)?.status || 'not_found';
+
+      setShowManualVoucherModal(false);
+      setMvPhone('');
+      setMvAmount('');
+      setMvSender('');
+      setMvSecCode('');
+      setMvOpNum('');
+      setMvFile(null);
+      setStatusMsg(
+        recStatus === 'matched'
+          ? 'Voucher manual registrado y VALIDADO automáticamente contra un pago Yape.'
+          : recStatus === 'duplicate'
+          ? 'Atención: el voucher manual fue marcado como DUPLICADO.'
+          : 'Voucher manual registrado (pendiente de pago Yape o revisión).'
+      );
+      fetchAll();
+    } finally {
+      setMvSaving(false);
+    }
+  }
+
+  const groupNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    groups.forEach((g) => map.set(g.id, g.name));
+    return map;
+  }, [groups]);
+
   const filteredPayments = payments.filter((p) => {
     if (!yapeSearch.trim()) return true;
     const q = yapeSearch.toLowerCase();
@@ -381,9 +516,19 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     );
   });
 
-  const filteredVouchers = vouchers.filter((v) =>
-    voucherFilter === 'all' ? true : v.status === voucherFilter
-  );
+  const filteredVouchers = vouchers.filter((v) => {
+    if (voucherFilter !== 'all' && v.status !== voucherFilter) return false;
+    if (!voucherSearch.trim()) return true;
+    const rawQ = voucherSearch.trim().toLowerCase();
+    const cleanPhoneQ = normalizePeruPhone(rawQ) || rawQ.replace(/\D/g, '');
+    return (
+      (cleanPhoneQ.length >= 4 && (v.customer_phone || '').includes(cleanPhoneQ)) ||
+      (v.sender_name || '').toLowerCase().includes(rawQ) ||
+      (v.operation_number || '').toLowerCase().includes(rawQ) ||
+      (v.security_code || '').includes(rawQ) ||
+      (v.amount !== null && String(v.amount).includes(rawQ))
+    );
+  });
 
   const unmatchedPayments = payments.filter((p) => p.match_status === 'unmatched');
 
@@ -599,6 +744,26 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
             {/* TAB 2: VOUCHERS WHATSAPP */}
             {tab === 'vouchers' && (
               <section className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="relative w-full max-w-md">
+                    <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                    <input
+                      type="text"
+                      value={voucherSearch}
+                      onChange={(e) => setVoucherSearch(e.target.value)}
+                      placeholder="Buscar por celular (954670291 o +51...), nombre o monto..."
+                      className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-3.5 text-sm focus:border-purple-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <button
+                    onClick={() => setShowManualVoucherModal(true)}
+                    className="flex items-center gap-1.5 rounded-xl bg-purple-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-purple-500"
+                  >
+                    <Plus className="h-4 w-4" /> Registrar Voucher Manual
+                  </button>
+                </div>
+
                 <div className="flex flex-wrap gap-2">
                   {[
                     { k: 'all', l: 'Todos' },
@@ -625,7 +790,8 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                   <table className="w-full text-left text-sm">
                     <thead className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-500">
                       <tr>
-                        <th className="px-4 py-3">Recibido WA</th>
+                        <th className="px-4 py-3">Fecha / Fuente</th>
+                        <th className="px-4 py-3">Celular Cliente</th>
                         <th className="px-4 py-3">Billetera / Remitente</th>
                         <th className="px-4 py-3">Monto</th>
                         <th className="px-4 py-3">Cód / N° Op.</th>
@@ -636,13 +802,33 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                     <tbody className="divide-y divide-slate-100">
                       {filteredVouchers.map((v) => {
                         const badge = VOUCHER_BADGE[v.status];
+                        const sourceLabel = v.group_id ? groupNameMap.get(v.group_id) || 'Grupo WA' : 'Manual';
                         return (
                           <tr key={v.id} className="hover:bg-slate-50">
                             <td className="px-4 py-3 text-xs text-slate-500">
                               <div>{new Date(v.created_at).toLocaleString('es-PE')}</div>
-                              <div className="text-[11px] text-slate-400">
-                                Por: {v.wa_sender_name || v.wa_sender_phone || '—'}
+                              <div className="mt-0.5 flex items-center gap-1.5">
+                                <span className="rounded bg-purple-50 px-1.5 py-0.5 text-[10px] font-semibold text-purple-700">
+                                  {sourceLabel}
+                                </span>
+                                <span className="text-[11px] text-slate-400">
+                                  {v.wa_sender_name || v.wa_sender_phone || ''}
+                                </span>
                               </div>
+                            </td>
+                            <td className="px-4 py-3">
+                              <button
+                                onClick={() => handleEditVoucherPhone(v)}
+                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-mono transition ${
+                                  v.customer_phone
+                                    ? 'border-blue-200 bg-blue-50 font-semibold text-blue-800 hover:bg-blue-100'
+                                    : 'border-dashed border-slate-300 text-slate-400 hover:border-slate-400 hover:text-slate-600'
+                                }`}
+                                title="Clic para asignar o editar celular del cliente"
+                              >
+                                <Phone className="h-3 w-3" />
+                                {v.customer_phone || 'Asignar cel.'}
+                              </button>
                             </td>
                             <td className="px-4 py-3">
                               <span className="mr-2 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-bold text-slate-700">
@@ -665,12 +851,14 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                             </td>
                             <td className="px-4 py-3 text-right">
                               <div className="flex justify-end gap-2">
-                                <button
-                                  onClick={() => openImagePreview('vouchers', v.image_path)}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                                >
-                                  <Eye className="h-3.5 w-3.5" /> Foto
-                                </button>
+                                {v.image_path && (
+                                  <button
+                                    onClick={() => openImagePreview('vouchers', v.image_path)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                                  >
+                                    <Eye className="h-3.5 w-3.5" /> Foto
+                                  </button>
+                                )}
                                 {['needs_review', 'not_found'].includes(v.status) && (
                                   <button
                                     onClick={() => {
@@ -689,8 +877,8 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                       })}
                       {filteredVouchers.length === 0 && (
                         <tr>
-                          <td colSpan={6} className="px-4 py-8 text-center text-sm text-slate-400">
-                            No hay vouchers en esta categoría.
+                          <td colSpan={7} className="px-4 py-8 text-center text-sm text-slate-400">
+                            No se encontraron vouchers con ese filtro o celular.
                           </td>
                         </tr>
                       )}
@@ -1042,6 +1230,130 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
             </button>
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img src={previewUrl} alt="Comprobante" className="max-h-[82vh] w-auto rounded-xl" />
+          </div>
+        </div>
+      )}
+
+      {/* Modal Voucher Manual */}
+      {showManualVoucherModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">Registrar Voucher Manual</h3>
+              <button onClick={() => setShowManualVoucherModal(false)}>
+                <X className="h-4 w-4 text-slate-500" />
+              </button>
+            </div>
+            <p className="mt-1 text-xs text-slate-500">
+              Se guardará y se intentará conciliar automáticamente contra los pagos Yape recibidos.
+            </p>
+
+            <form onSubmit={handleCreateManualVoucher} className="mt-4 space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-medium text-slate-600">Celular Cliente (9 dígitos)</label>
+                  <input
+                    type="text"
+                    value={mvPhone}
+                    onChange={(e) => setMvPhone(e.target.value)}
+                    placeholder="954670291 o +51 954..."
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-slate-600">Billetera / Banco</label>
+                  <select
+                    value={mvWallet}
+                    onChange={(e) => setMvWallet(e.target.value as typeof mvWallet)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  >
+                    <option value="YAPE">YAPE</option>
+                    <option value="PLIN">PLIN</option>
+                    <option value="BCP">BCP</option>
+                    <option value="BBVA">BBVA</option>
+                    <option value="INTERBANK">INTERBANK</option>
+                    <option value="SCOTIABANK">SCOTIABANK</option>
+                    <option value="OTRO">OTRO</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-medium text-slate-600">Monto (S/) *</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    required
+                    value={mvAmount}
+                    onChange={(e) => setMvAmount(e.target.value)}
+                    placeholder="45.00"
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-slate-600">Remitente</label>
+                  <input
+                    type="text"
+                    value={mvSender}
+                    onChange={(e) => setMvSender(e.target.value)}
+                    placeholder="Nombre quien pagó"
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-medium text-slate-600">Cód. Seguridad (3 dígitos)</label>
+                  <input
+                    type="text"
+                    maxLength={3}
+                    value={mvSecCode}
+                    onChange={(e) => setMvSecCode(e.target.value.replace(/\D/g, ''))}
+                    placeholder="253"
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-slate-600">N° de Operación</label>
+                  <input
+                    type="text"
+                    value={mvOpNum}
+                    onChange={(e) => setMvOpNum(e.target.value)}
+                    placeholder="Opcional"
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-medium text-slate-600">Captura del voucher (opcional)</label>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => setMvFile(e.target.files?.[0] || null)}
+                  className="mt-1 block w-full text-xs text-slate-600"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowManualVoucherModal(false)}
+                  className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={mvSaving}
+                  className="rounded-lg bg-purple-600 px-4 py-2 text-xs font-semibold text-white hover:bg-purple-500 disabled:opacity-50"
+                >
+                  {mvSaving ? 'Guardando...' : 'Guardar y Validar'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

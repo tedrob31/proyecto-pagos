@@ -6,10 +6,20 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.provider.Settings
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+
+data class RemoteYapePayment(
+    val amount: Double,
+    val senderName: String,
+    val securityCode: String?,
+    val receivedAtIso: String,
+    val matchStatus: String
+)
 
 object ApiClient {
     private val executor = Executors.newSingleThreadExecutor()
@@ -73,6 +83,59 @@ object ApiClient {
                 put("app_version", "1.0.0")
             }
             postJson("$baseUrl/api/webhooks/heartbeat", token, payload.toString())
+        }
+    }
+
+    fun fetchRecentPaymentsAsync(
+        context: Context,
+        onResult: (List<RemoteYapePayment>?) -> Unit
+    ) {
+        executor.execute {
+            val appCtx = context.applicationContext
+            val baseUrl = Prefs.getServerUrl(appCtx)
+            val token = Prefs.getDeviceToken(appCtx)
+            if (baseUrl.isBlank() || token.isBlank()) {
+                onResult(null)
+                return@execute
+            }
+
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL("$baseUrl/api/webhooks/recent")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                    setRequestProperty("x-device-token", token)
+                }
+                if (conn.responseCode in 200..299) {
+                    val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                    val json = JSONObject(body)
+                    val arr = json.optJSONArray("payments")
+                    val items = mutableListOf<RemoteYapePayment>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.getJSONObject(i)
+                            items.add(
+                                RemoteYapePayment(
+                                    amount = obj.optDouble("amount", 0.0),
+                                    senderName = obj.optString("sender_name", "Remitente"),
+                                    securityCode = obj.optString("security_code", "").takeIf { it.isNotBlank() && it != "null" },
+                                    receivedAtIso = obj.optString("received_at", ""),
+                                    matchStatus = obj.optString("match_status", "unmatched")
+                                )
+                            )
+                        }
+                    }
+                    onResult(items)
+                } else {
+                    onResult(null)
+                }
+            } catch (_: Exception) {
+                onResult(null)
+            } finally {
+                conn?.disconnect()
+            }
         }
     }
 
