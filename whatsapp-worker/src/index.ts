@@ -239,7 +239,8 @@ async function startWhatsAppWorker() {
         const mimeType = imageMsg.mimetype || 'image/jpeg';
         const ext = mimeType.includes('png') ? 'png' : mimeType.includes('webp') ? 'webp' : 'jpg';
         const dateFolder = new Date().toISOString().slice(0, 10);
-        const imagePath = `pagos/vouchers/${dateFolder}/${waMessageId}.${ext}`;
+        const r2Prefix = (process.env.R2_PREFIX || 'yape-pago').trim().replace(/^\/+|\/+$/g, '');
+        const imagePath = `${r2Prefix}/vouchers/${dateFolder}/${waMessageId}.${ext}`;
         const imageSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
 
         try {

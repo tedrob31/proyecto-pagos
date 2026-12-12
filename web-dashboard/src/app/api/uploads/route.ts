@@ -37,7 +37,8 @@ export async function POST(req: NextRequest) {
     const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
     const ext = (file.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
     const dateFolder = new Date().toISOString().slice(0, 10);
-    const relativeKey = `pagos/${folder}/${dateFolder}/${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    const r2Prefix = (process.env.R2_PREFIX || 'yape-pago').trim().replace(/^\/+|\/+$/g, '');
+    const relativeKey = `${r2Prefix}/${folder}/${dateFolder}/${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
 
     await uploadToR2(relativeKey, buffer, file.type || 'image/jpeg');
 
