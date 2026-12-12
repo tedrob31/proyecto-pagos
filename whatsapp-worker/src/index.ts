@@ -92,6 +92,46 @@ function unwrapTextMessage(msg: WAMessage): { text: string; quotedStanzaId: stri
   return null;
 }
 
+async function syncGroups(sock: ReturnType<typeof makeWASocket>) {
+  try {
+    const groups = await sock.groupFetchAllParticipating();
+    const list = Object.values(groups);
+
+    // Insertar grupos nuevos sin sobreescribir is_active / bot_mode de los existentes
+    if (list.length > 0) {
+      const newRows = list.map((g) => ({
+        group_jid: g.id,
+        name: g.subject || g.id,
+        is_active: false,
+        bot_mode: 'silent' as const,
+      }));
+      await supabase
+        .from('whatsapp_groups')
+        .upsert(newRows, { onConflict: 'group_jid', ignoreDuplicates: true });
+
+      // Actualizar nombre si algun grupo fue renombrado
+      for (const g of list) {
+        if (g.subject) {
+          await supabase
+            .from('whatsapp_groups')
+            .update({ name: g.subject })
+            .eq('group_jid', g.id);
+        }
+      }
+      lastGroupsFetch = 0;
+    }
+
+    await supabase
+      .from('whatsapp_session_state')
+      .update({ sync_groups_requested_at: null, updated_at: new Date().toISOString() })
+      .eq('id', 'default');
+
+    logger.info({ count: list.length }, 'Grupos de WhatsApp sincronizados');
+  } catch (err) {
+    logger.warn({ err }, 'No se pudieron sincronizar los grupos de WhatsApp');
+  }
+}
+
 async function startWhatsAppWorker() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
@@ -104,7 +144,14 @@ async function startWhatsAppWorker() {
     browser: ['YapeControl', 'Chrome', '1.0.0'],
   });
 
+  let syncPollTimer: NodeJS.Timeout | null = null;
+
   sock.ev.on('creds.update', saveCreds);
+
+  // Auto-detectar nuevos grupos apenas te agreguen
+  sock.ev.on('groups.upsert', async () => {
+    await syncGroups(sock);
+  });
 
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect, qr } = update;
@@ -118,28 +165,27 @@ async function startWhatsAppWorker() {
       const phone = sock.user?.id?.split(':')[0] || null;
       logger.info({ phone }, 'WhatsApp conectado exitosamente');
       await updateSessionState('connected', null, phone);
+      await syncGroups(sock);
 
-      // Descubrir grupos actuales y registrarlos como inactivos (silent) para habilitarlos desde el panel web
-      try {
-        const groups = await sock.groupFetchAllParticipating();
-        const rows = Object.values(groups).map((g) => ({
-          group_jid: g.id,
-          name: g.subject || g.id,
-          is_active: false,
-          bot_mode: 'silent' as const,
-        }));
-        if (rows.length > 0) {
-          await supabase
-            .from('whatsapp_groups')
-            .upsert(rows, { onConflict: 'group_jid', ignoreDuplicates: true });
-          lastGroupsFetch = 0;
+      // Escuchar solicitudes del boton "Actualizar grupos" desde el panel web
+      if (syncPollTimer) clearInterval(syncPollTimer);
+      syncPollTimer = setInterval(async () => {
+        const { data } = await supabase
+          .from('whatsapp_session_state')
+          .select('sync_groups_requested_at')
+          .eq('id', 'default')
+          .maybeSingle();
+        if (data?.sync_groups_requested_at) {
+          await syncGroups(sock);
         }
-      } catch (err) {
-        logger.warn({ err }, 'No se pudieron sincronizar los grupos al conectar');
-      }
+      }, 6_000);
     }
 
     if (connection === 'close') {
+      if (syncPollTimer) {
+        clearInterval(syncPollTimer);
+        syncPollTimer = null;
+      }
       const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
       logger.warn({ statusCode, shouldReconnect }, 'Conexión de WhatsApp cerrada');

@@ -64,6 +64,8 @@ interface Voucher {
   operation_number: string | null;
   security_code: string | null;
   voucher_datetime: string | null;
+  ai_confidence: number | null;
+  notes: string | null;
   status: 'matched' | 'duplicate' | 'needs_review' | 'not_found' | 'discarded';
   match_method: string | null;
   matched_payment_id: string | null;
@@ -124,6 +126,7 @@ interface WhatsAppSession {
   status: 'disconnected' | 'qr_ready' | 'connected';
   qr_data: string | null;
   connected_phone: string | null;
+  sync_groups_requested_at: string | null;
   updated_at: string;
 }
 
@@ -154,7 +157,9 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   // Filtros y modales
   const [yapeSearch, setYapeSearch] = useState('');
   const [voucherFilter, setVoucherFilter] = useState<string>('all');
+  const [voucherGroupFilter, setVoucherGroupFilter] = useState<string>('all');
   const [voucherSearch, setVoucherSearch] = useState('');
+  const [syncingGroups, setSyncingGroups] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [matchingVoucher, setMatchingVoucher] = useState<Voucher | null>(null);
   const [selectedPaymentId, setSelectedPaymentId] = useState<string>('');
@@ -221,6 +226,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'expenses' }, () => fetchAll())
       .on('postgres_changes', { event: '*', schema: 'public', table: 'cash_sessions' }, () => fetchAll())
       .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_session_state' }, () => fetchAll())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_groups' }, () => fetchAll())
       .subscribe();
 
     return () => {
@@ -407,6 +413,26 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     fetchAll();
   }
 
+  async function handleRequestSyncGroups() {
+    setSyncingGroups(true);
+    const { error } = await supabase
+      .from('whatsapp_session_state')
+      .update({ sync_groups_requested_at: new Date().toISOString() })
+      .eq('id', 'default');
+
+    if (error) {
+      setStatusMsg(`Error solicitando actualización de grupos: ${error.message}`);
+      setSyncingGroups(false);
+      return;
+    }
+
+    setStatusMsg('Sincronizando grupos desde WhatsApp... espera unos segundos.');
+    setTimeout(() => {
+      fetchAll();
+      setSyncingGroups(false);
+    }, 7000);
+  }
+
   async function handleEditVoucherPhone(v: Voucher) {
     const raw = window.prompt(
       'Ingresa el celular del cliente (9 dígitos, ej: 954670291 o +51 954 670 291):',
@@ -528,6 +554,10 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
 
   const filteredVouchers = vouchers.filter((v) => {
     if (voucherFilter !== 'all' && v.status !== voucherFilter) return false;
+    if (voucherGroupFilter === 'manual' && v.group_id !== null) return false;
+    if (voucherGroupFilter !== 'all' && voucherGroupFilter !== 'manual' && v.group_id !== voucherGroupFilter) {
+      return false;
+    }
     if (!voucherSearch.trim()) return true;
     const rawQ = voucherSearch.trim().toLowerCase();
     const cleanPhoneQ = normalizePeruPhone(rawQ) || rawQ.replace(/\D/g, '');
@@ -755,15 +785,31 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
             {tab === 'vouchers' && (
               <section className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="relative w-full max-w-md">
-                    <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-                    <input
-                      type="text"
-                      value={voucherSearch}
-                      onChange={(e) => setVoucherSearch(e.target.value)}
-                      placeholder="Buscar por celular (954670291 o +51...), nombre o monto..."
-                      className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-3.5 text-sm focus:border-purple-500 focus:outline-none"
-                    />
+                  <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+                    <div className="relative flex-1 min-w-[220px] max-w-md">
+                      <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                      <input
+                        type="text"
+                        value={voucherSearch}
+                        onChange={(e) => setVoucherSearch(e.target.value)}
+                        placeholder="Buscar por celular (954670291 o +51...), nombre o monto..."
+                        className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-3.5 text-sm focus:border-purple-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <select
+                      value={voucherGroupFilter}
+                      onChange={(e) => setVoucherGroupFilter(e.target.value)}
+                      className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 focus:border-purple-500 focus:outline-none"
+                    >
+                      <option value="all">Todos los grupos</option>
+                      {groups.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          Grupo: {g.name}
+                        </option>
+                      ))}
+                      <option value="manual">Ingreso Manual</option>
+                    </select>
                   </div>
 
                   <button
@@ -800,7 +846,8 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                   <table className="w-full text-left text-sm">
                     <thead className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-500">
                       <tr>
-                        <th className="px-4 py-3">Fecha / Fuente</th>
+                        <th className="px-4 py-3">Fecha / Hora</th>
+                        <th className="px-4 py-3">Grupo / Fuente</th>
                         <th className="px-4 py-3">Celular Cliente</th>
                         <th className="px-4 py-3">Billetera / Remitente</th>
                         <th className="px-4 py-3">Monto</th>
@@ -813,18 +860,25 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                       {filteredVouchers.map((v) => {
                         const badge = VOUCHER_BADGE[v.status];
                         const sourceLabel = v.group_id ? groupNameMap.get(v.group_id) || 'Grupo WA' : 'Manual';
+                        const isLowConfidence = v.ai_confidence !== null && Number(v.ai_confidence) < 0.7;
                         return (
                           <tr key={v.id} className="hover:bg-slate-50">
                             <td className="px-4 py-3 text-xs text-slate-500">
                               <div>{new Date(v.created_at).toLocaleString('es-PE')}</div>
-                              <div className="mt-0.5 flex items-center gap-1.5">
-                                <span className="rounded bg-purple-50 px-1.5 py-0.5 text-[10px] font-semibold text-purple-700">
-                                  {sourceLabel}
-                                </span>
-                                <span className="text-[11px] text-slate-400">
-                                  {v.wa_sender_name || v.wa_sender_phone || ''}
-                                </span>
+                              <div className="text-[11px] text-slate-400">
+                                {v.wa_sender_name || v.wa_sender_phone || ''}
                               </div>
+                            </td>
+                            <td className="px-4 py-3">
+                              <span
+                                className={`inline-flex rounded-lg border px-2 py-0.5 text-xs font-semibold ${
+                                  v.group_id
+                                    ? 'border-purple-200 bg-purple-50 text-purple-800'
+                                    : 'border-slate-200 bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {sourceLabel}
+                              </span>
                             </td>
                             <td className="px-4 py-3">
                               <button
@@ -855,9 +909,16 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                               {v.operation_number ? `Op: ${v.operation_number}` : !v.security_code ? '—' : ''}
                             </td>
                             <td className="px-4 py-3">
-                              <span className={`inline-flex rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badge.cls}`}>
-                                {badge.label}
-                              </span>
+                              <div className="flex flex-col items-start gap-1">
+                                <span className={`inline-flex rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badge.cls}`}>
+                                  {badge.label}
+                                </span>
+                                {isLowConfidence && (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
+                                    <AlertTriangle className="h-3 w-3" /> Baja nitidez ({Math.round(Number(v.ai_confidence) * 100)}%)
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="px-4 py-3 text-right">
                               <div className="flex justify-end gap-2">
@@ -887,7 +948,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                       })}
                       {filteredVouchers.length === 0 && (
                         <tr>
-                          <td colSpan={7} className="px-4 py-8 text-center text-sm text-slate-400">
+                          <td colSpan={8} className="px-4 py-8 text-center text-sm text-slate-400">
                             No se encontraron vouchers con ese filtro o celular.
                           </td>
                         </tr>
@@ -1188,7 +1249,20 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                   </div>
 
                   <div className="mt-4 space-y-2">
-                    <h3 className="text-xs font-bold uppercase text-slate-500">Grupos detectados</h3>
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-xs font-bold uppercase text-slate-500">
+                        Grupos detectados ({groups.length})
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={handleRequestSyncGroups}
+                        disabled={syncingGroups || waSession?.status !== 'connected'}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-purple-200 bg-purple-50 px-2.5 py-1 text-xs font-semibold text-purple-700 hover:bg-purple-100 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${syncingGroups ? 'animate-spin' : ''}`} />
+                        {syncingGroups ? 'Sincronizando...' : 'Actualizar grupos'}
+                      </button>
+                    </div>
                     {groups.map((g) => (
                       <div key={g.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50 p-3 text-xs">
                         <label className="flex items-center gap-2 font-semibold text-slate-800">
