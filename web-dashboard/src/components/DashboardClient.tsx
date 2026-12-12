@@ -620,6 +620,14 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     return map;
   }, [destAccounts]);
 
+  const matchedVoucherByPaymentId = useMemo(() => {
+    const map = new Map<string, Voucher>();
+    vouchers.forEach((v) => {
+      if (v.matched_payment_id) map.set(v.matched_payment_id, v);
+    });
+    return map;
+  }, [vouchers]);
+
   const filteredPayments = payments.filter((p) => {
     if (!yapeSearch.trim()) return true;
     const q = yapeSearch.toLowerCase();
@@ -815,40 +823,77 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                         <th className="px-4 py-3">Cód. Seg.</th>
                         <th className="px-4 py-3">Origen</th>
                         <th className="px-4 py-3">Estado</th>
+                        <th className="px-4 py-3 text-right">Voucher</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {filteredPayments.map((p) => (
-                        <tr key={p.id} className="hover:bg-slate-50">
-                          <td className="px-4 py-3 text-xs text-slate-500">
-                            {new Date(p.received_at).toLocaleString('es-PE')}
-                          </td>
-                          <td className="px-4 py-3 font-medium text-slate-900">{p.sender_name}</td>
-                          <td className="px-4 py-3 font-bold text-emerald-700">
-                            S/ {Number(p.amount).toFixed(2)}
-                          </td>
-                          <td className="px-4 py-3 font-mono text-xs text-slate-700">
-                            {p.security_code || '—'}
-                          </td>
-                          <td className="px-4 py-3 text-xs text-slate-500">
-                            {p.source === 'apk_notification' ? 'APK Vivo' : 'Excel'}
-                          </td>
-                          <td className="px-4 py-3">
-                            {p.match_status === 'matched' ? (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
-                                <CheckCircle2 className="h-3 w-3" /> Conciliado
-                              </span>
-                            ) : (
-                              <span className="inline-flex rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-                                Sin voucher
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
+                      {filteredPayments.map((p) => {
+                        const matchedVoucher = matchedVoucherByPaymentId.get(p.id) || null;
+                        const matchedGroup = matchedVoucher?.group_id
+                          ? groupNameMap.get(matchedVoucher.group_id) || 'Grupo WA'
+                          : matchedVoucher
+                          ? 'Manual'
+                          : null;
+                        return (
+                          <tr key={p.id} className="hover:bg-slate-50">
+                            <td className="px-4 py-3 text-xs text-slate-500">
+                              {new Date(p.received_at).toLocaleString('es-PE')}
+                            </td>
+                            <td className="px-4 py-3 font-medium text-slate-900">{p.sender_name}</td>
+                            <td className="px-4 py-3 font-bold text-emerald-700">
+                              S/ {Number(p.amount).toFixed(2)}
+                            </td>
+                            <td className="px-4 py-3 font-mono text-xs text-slate-700">
+                              {p.security_code || '—'}
+                            </td>
+                            <td className="px-4 py-3 text-xs text-slate-500">
+                              {p.source === 'apk_notification' ? 'APK Vivo' : 'Excel'}
+                            </td>
+                            <td className="px-4 py-3">
+                              {p.match_status === 'matched' ? (
+                                <div className="flex flex-col items-start gap-0.5">
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
+                                    <CheckCircle2 className="h-3 w-3" /> Conciliado
+                                  </span>
+                                  {matchedVoucher?.customer_phone && (
+                                    <span className="font-mono text-[11px] text-blue-700">
+                                      Cel: {matchedVoucher.customer_phone}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="inline-flex rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                                  Sin voucher
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              {p.match_status === 'matched' && matchedVoucher ? (
+                                <div className="flex items-center justify-end gap-2">
+                                  {matchedGroup && (
+                                    <span className="rounded bg-purple-50 px-1.5 py-0.5 text-[10px] font-semibold text-purple-700">
+                                      {matchedGroup}
+                                    </span>
+                                  )}
+                                  {matchedVoucher.image_path && (
+                                    <button
+                                      onClick={() => openImagePreview('vouchers', matchedVoucher.image_path)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                                    >
+                                      <Eye className="h-3.5 w-3.5" /> Foto
+                                    </button>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-xs text-slate-300">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                       {filteredPayments.length === 0 && (
                         <tr>
-                          <td colSpan={6} className="px-4 py-8 text-center text-sm text-slate-400">
+                          <td colSpan={7} className="px-4 py-8 text-center text-sm text-slate-400">
                             Aún no hay pagos Yape registrados.
                           </td>
                         </tr>
