@@ -70,6 +70,16 @@ interface Voucher {
   created_at: string;
 }
 
+function toPeruDateStr(input: Date | string): string {
+  const date = typeof input === 'string' ? new Date(input) : input;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Lima',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
 function normalizePeruPhone(input: string): string | null {
   const match = input.match(/(?<!\d)(?:\+?51[\s.\-()]*)?(9(?:[\s.\-]*\d){8})(?!\d)/);
   if (!match) return null;
@@ -219,9 +229,9 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   }, [fetchAll, supabase]);
 
   const openSession = sessions.find((s) => s.status === 'open') || null;
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = toPeruDateStr(new Date());
 
-  const todayPayments = payments.filter((p) => p.received_at.slice(0, 10) === todayStr);
+  const todayPayments = payments.filter((p) => toPeruDateStr(p.received_at) === todayStr);
   const totalYapeToday = todayPayments.reduce((acc, p) => acc + Number(p.amount), 0);
   const matchedYapeToday = todayPayments
     .filter((p) => p.match_status === 'matched')
@@ -229,7 +239,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   const pendingVouchersCount = vouchers.filter((v) => ['needs_review', 'not_found'].includes(v.status)).length;
   const duplicateVouchersCount = vouchers.filter((v) => v.status === 'duplicate').length;
   const todayExpensesTotal = expenses
-    .filter((e) => e.expense_at.slice(0, 10) === todayStr)
+    .filter((e) => toPeruDateStr(e.expense_at) === todayStr)
     .reduce((acc, e) => acc + Number(e.amount), 0);
 
   const primaryDevice = devices[0] || null;
