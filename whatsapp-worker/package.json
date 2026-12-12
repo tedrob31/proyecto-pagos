@@ -9,6 +9,7 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.726.0",
     "@hapi/boom": "^10.0.1",
     "@supabase/supabase-js": "^2.49.1",
     "@whiskeysockets/baileys": "^6.7.16",

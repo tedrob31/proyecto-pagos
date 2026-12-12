@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServerSupabase } from '@/lib/supabase/server';
-import { createAdminSupabase } from '@/lib/supabase/admin';
+import { buildR2PublicUrl } from '@/lib/r2';
 
 export async function POST(req: NextRequest) {
   const supabase = await createServerSupabase();
@@ -19,20 +19,12 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Usuario inactivo' }, { status: 403 });
   }
 
-  const body = (await req.json()) as { bucket?: 'vouchers' | 'receipts'; path?: string };
-  const bucket = body.bucket === 'receipts' ? 'receipts' : 'vouchers';
+  const body = (await req.json()) as { path?: string };
   const path = body.path?.trim();
 
   if (!path) {
     return NextResponse.json({ error: 'Ruta de imagen requerida' }, { status: 400 });
   }
 
-  const admin = createAdminSupabase();
-  const { data, error } = await admin.storage.from(bucket).createSignedUrl(path, 300);
-
-  if (error || !data?.signedUrl) {
-    return NextResponse.json({ error: error?.message || 'No se pudo generar URL' }, { status: 500 });
-  }
-
-  return NextResponse.json({ url: data.signedUrl });
+  return NextResponse.json({ url: buildR2PublicUrl(path) });
 }

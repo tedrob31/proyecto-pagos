@@ -12,6 +12,7 @@ import makeWASocket, {
 import { createClient } from '@supabase/supabase-js';
 import { analyzeVoucherImage } from './vision.js';
 import { extractPeruPhone } from './phone.js';
+import { uploadToR2 } from './r2.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -238,15 +239,13 @@ async function startWhatsAppWorker() {
         const mimeType = imageMsg.mimetype || 'image/jpeg';
         const ext = mimeType.includes('png') ? 'png' : mimeType.includes('webp') ? 'webp' : 'jpg';
         const dateFolder = new Date().toISOString().slice(0, 10);
-        const imagePath = `${dateFolder}/${waMessageId}.${ext}`;
+        const imagePath = `pagos/vouchers/${dateFolder}/${waMessageId}.${ext}`;
         const imageSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
 
-        const { error: uploadErr } = await supabase.storage
-          .from('vouchers')
-          .upload(imagePath, buffer, { contentType: mimeType, upsert: false });
-
-        if (uploadErr && !uploadErr.message.includes('already exists')) {
-          logger.error({ uploadErr }, 'Error subiendo voucher a Storage');
+        try {
+          await uploadToR2(imagePath, buffer, mimeType);
+        } catch (uploadErr) {
+          logger.error({ uploadErr }, 'Error subiendo voucher a Cloudflare R2');
           continue;
         }
 

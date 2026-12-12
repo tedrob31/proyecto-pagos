@@ -294,14 +294,16 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
 
     let receiptPath: string | null = null;
     if (expFile) {
-      const ext = expFile.name.split('.').pop() || 'jpg';
-      const path = `${todayStr}/${Date.now()}.${ext}`;
-      const { error: upErr } = await supabase.storage.from('receipts').upload(path, expFile);
-      if (upErr) {
-        setStatusMsg(`Error subiendo comprobante: ${upErr.message}`);
+      const form = new FormData();
+      form.append('file', expFile);
+      form.append('folder', 'receipts');
+      const upRes = await fetch('/api/uploads', { method: 'POST', body: form });
+      const upData = await upRes.json();
+      if (!upRes.ok || !upData.path) {
+        setStatusMsg(`Error subiendo comprobante a R2: ${upData.error || 'Error desconocido'}`);
         return;
       }
-      receiptPath = path;
+      receiptPath = upData.path;
     }
 
     const { error } = await supabase.from('expenses').insert({
@@ -435,20 +437,18 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
       let imageSha256 = `manual_${crypto.randomUUID()}`;
 
       if (mvFile) {
-        const buffer = await mvFile.arrayBuffer();
-        const hashBuf = await crypto.subtle.digest('SHA-256', buffer);
-        imageSha256 = Array.from(new Uint8Array(hashBuf))
-          .map((b) => b.toString(16).padStart(2, '0'))
-          .join('');
-
-        const ext = mvFile.name.split('.').pop() || 'jpg';
-        imagePath = `manual/${todayStr}/${Date.now()}.${ext}`;
-        const { error: upErr } = await supabase.storage.from('vouchers').upload(imagePath, mvFile);
-        if (upErr) {
-          setStatusMsg(`Error subiendo imagen del voucher: ${upErr.message}`);
+        const form = new FormData();
+        form.append('file', mvFile);
+        form.append('folder', 'vouchers');
+        const upRes = await fetch('/api/uploads', { method: 'POST', body: form });
+        const upData = await upRes.json();
+        if (!upRes.ok || !upData.path) {
+          setStatusMsg(`Error subiendo imagen a R2: ${upData.error || 'Error desconocido'}`);
           setMvSaving(false);
           return;
         }
+        imagePath = upData.path;
+        imageSha256 = upData.sha256;
       }
 
       const { data: inserted, error: insErr } = await supabase
