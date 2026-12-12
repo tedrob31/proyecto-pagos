@@ -4,6 +4,7 @@ export interface ExtractedVoucher {
   amount: number | null;
   sender_name: string | null;
   destination_name: string | null;
+  destination_phone_last4: string | null;
   operation_number: string | null;
   security_code: string | null;
   voucher_datetime: string | null;
@@ -18,6 +19,7 @@ Analiza la imagen y devuelve ÚNICAMENTE un JSON válido con esta estructura exa
   "amount": number | null,
   "sender_name": string | null,
   "destination_name": string | null,
+  "destination_phone_last4": string | null,
   "operation_number": string | null,
   "security_code": string | null,
   "voucher_datetime": string | null,
@@ -27,10 +29,12 @@ Analiza la imagen y devuelve ÚNICAMENTE un JSON válido con esta estructura exa
 Reglas estrictas:
 1. Si la imagen NO es una captura o foto de comprobante de pago/transferencia, responde is_voucher: false y los demás campos en null.
 2. "amount" debe ser número decimal sin símbolo de moneda (ej: 45.50).
-3. "security_code": solo los 3 dígitos del "Código de seguridad" si aparece en capturas de Yape (ej: "482"), sino null.
-4. "operation_number": número de operación o transacción sin espacios, si aparece.
-5. "voucher_datetime": fecha y hora en formato ISO-8601 con zona horaria de Perú (-05:00), ej: "2026-12-10T14:35:00-05:00". Si no se ve clara la fecha/hora, usa null.
-6. "confidence": número entre 0.00 y 1.00 indicando tu confianza en la lectura.`;
+3. "destination_name": en comprobantes de envío ("¡Yapeaste!", "Operación exitosa", "Envío a contactos", "Plin enviado"), el nombre principal que aparece debajo del monto o junto a "Contacto" / "Para" es el DESTINATARIO (quien recibe el dinero). Ponlo en "destination_name" y NO en "sender_name" (deja "sender_name" en null si el comprobante no muestra quién envió).
+4. "destination_phone_last4": los últimos 3 o 4 dígitos visibles del celular destino si aparecen (ej: de "*** *** 856" extrae "856", de "•3856" extrae "3856"). Solo dígitos, o null si no aparece.
+5. "security_code": solo los 3 dígitos del "Código de seguridad" si aparece en capturas de Yape (ej: "482"), sino null.
+6. "operation_number": número de operación o transacción sin espacios, si aparece.
+7. "voucher_datetime": fecha y hora en formato ISO-8601 con zona horaria de Perú (-05:00), ej: "2026-12-10T14:35:00-05:00". Si no se ve clara la fecha/hora, usa null.
+8. "confidence": número entre 0.00 y 1.00 indicando tu confianza en la nitidez y lectura.`;
 
 export async function analyzeVoucherImage(
   imageBuffer: Buffer,
@@ -99,6 +103,9 @@ export async function analyzeVoucherImage(
       : null,
     destination_name: typeof rawParsed.destination_name === 'string' && rawParsed.destination_name.trim()
       ? rawParsed.destination_name.trim()
+      : null,
+    destination_phone_last4: typeof rawParsed.destination_phone_last4 === 'string'
+      ? rawParsed.destination_phone_last4.replace(/\D/g, '').slice(-4) || null
       : null,
     operation_number: typeof rawParsed.operation_number === 'string' && rawParsed.operation_number.trim()
       ? rawParsed.operation_number.replace(/\s+/g, '')

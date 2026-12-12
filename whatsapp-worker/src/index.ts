@@ -314,6 +314,7 @@ async function startWhatsAppWorker() {
             amount: parsed.amount,
             sender_name: parsed.sender_name,
             destination_name: parsed.destination_name,
+            destination_phone_last4: parsed.destination_phone_last4,
             operation_number: parsed.operation_number,
             security_code: parsed.security_code,
             voucher_datetime: parsed.voucher_datetime,

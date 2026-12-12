@@ -15,6 +15,7 @@ import {
   Search,
   Settings,
   Smartphone,
+  Trash2,
   Upload,
   Wallet,
   MessageSquare,
@@ -53,6 +54,7 @@ interface YapePayment {
 interface Voucher {
   id: string;
   group_id: string | null;
+  destination_account_id: string | null;
   wa_sender_name: string | null;
   wa_sender_phone: string | null;
   customer_phone: string | null;
@@ -61,15 +63,27 @@ interface Voucher {
   origin_wallet: string | null;
   amount: number | null;
   sender_name: string | null;
+  destination_name: string | null;
+  destination_phone_last4: string | null;
   operation_number: string | null;
   security_code: string | null;
   voucher_datetime: string | null;
   ai_confidence: number | null;
   notes: string | null;
-  status: 'matched' | 'duplicate' | 'needs_review' | 'not_found' | 'discarded';
+  status: 'matched' | 'duplicate' | 'needs_review' | 'not_found' | 'discarded' | 'external_account';
   match_method: string | null;
   matched_payment_id: string | null;
   created_at: string;
+}
+
+interface DestinationAccount {
+  id: string;
+  label: string;
+  wallet_type: 'YAPE' | 'PLIN' | 'BANCO' | 'OTRO';
+  name_aliases: string[];
+  phone_last_digits: string | null;
+  auto_reconcile: boolean;
+  is_active: boolean;
 }
 
 function toPeruDateStr(input: Date | string): string {
@@ -134,6 +148,7 @@ type TabKey = 'yape' | 'vouchers' | 'caja' | 'config';
 
 const VOUCHER_BADGE: Record<Voucher['status'], { label: string; cls: string }> = {
   matched: { label: 'VALIDADO', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+  external_account: { label: 'OTRA CUENTA', cls: 'bg-indigo-100 text-indigo-800 border-indigo-200' },
   duplicate: { label: 'DUPLICADO', cls: 'bg-red-100 text-red-800 border-red-200' },
   needs_review: { label: 'REVISAR', cls: 'bg-amber-100 text-amber-800 border-amber-200' },
   not_found: { label: 'NO ENCONTRADO', cls: 'bg-orange-100 text-orange-800 border-orange-200' },
@@ -153,6 +168,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   const [sessions, setSessions] = useState<CashSession[]>([]);
   const [groups, setGroups] = useState<WhatsAppGroup[]>([]);
   const [waSession, setWaSession] = useState<WhatsAppSession | null>(null);
+  const [destAccounts, setDestAccounts] = useState<DestinationAccount[]>([]);
 
   // Filtros y modales
   const [yapeSearch, setYapeSearch] = useState('');
@@ -194,8 +210,15 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   const [newDeviceName, setNewDeviceName] = useState('');
   const [createdDeviceToken, setCreatedDeviceToken] = useState<string | null>(null);
 
+  // Form cuenta destino
+  const [accLabel, setAccLabel] = useState('');
+  const [accWallet, setAccWallet] = useState<'YAPE' | 'PLIN' | 'BANCO' | 'OTRO'>('YAPE');
+  const [accAliases, setAccAliases] = useState('');
+  const [accLastDigits, setAccLastDigits] = useState('');
+  const [accAutoReconcile, setAccAutoReconcile] = useState(true);
+
   const fetchAll = useCallback(async () => {
-    const [dRes, pRes, vRes, eRes, sRes, gRes, waRes] = await Promise.all([
+    const [dRes, pRes, vRes, eRes, sRes, gRes, waRes, daRes] = await Promise.all([
       supabase.from('devices').select('*').order('created_at', { ascending: false }),
       supabase.from('yape_payments').select('*').order('received_at', { ascending: false }).limit(200),
       supabase.from('vouchers').select('*').order('created_at', { ascending: false }).limit(200),
@@ -203,6 +226,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
       supabase.from('cash_sessions').select('*').order('opened_at', { ascending: false }).limit(20),
       supabase.from('whatsapp_groups').select('*').order('name', { ascending: true }),
       supabase.from('whatsapp_session_state').select('*').eq('id', 'default').maybeSingle(),
+      supabase.from('destination_accounts').select('*').order('auto_reconcile', { ascending: false }).order('created_at', { ascending: true }),
     ]);
 
     if (dRes.data) setDevices(dRes.data as Device[]);
@@ -212,6 +236,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     if (sRes.data) setSessions(sRes.data as CashSession[]);
     if (gRes.data) setGroups(gRes.data as WhatsAppGroup[]);
     if (waRes.data) setWaSession(waRes.data as WhatsAppSession);
+    if (daRes.data) setDestAccounts(daRes.data as DestinationAccount[]);
     setLoading(false);
   }, [supabase]);
 
@@ -227,6 +252,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'cash_sessions' }, () => fetchAll())
       .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_session_state' }, () => fetchAll())
       .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_groups' }, () => fetchAll())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'destination_accounts' }, () => fetchAll())
       .subscribe();
 
     return () => {
@@ -536,11 +562,63 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     }
   }
 
+  async function handleAddDestinationAccount(e: React.FormEvent) {
+    e.preventDefault();
+    const aliases = accAliases
+      .split(',')
+      .map((a) => a.trim())
+      .filter((a) => a.length >= 2);
+    if (!accLabel.trim() || aliases.length === 0) {
+      setStatusMsg('Ingresa un nombre de cuenta y al menos un alias separado por comas.');
+      return;
+    }
+
+    const cleanDigits = accLastDigits.replace(/\D/g, '').slice(-4) || null;
+    const { error } = await supabase.from('destination_accounts').insert({
+      label: accLabel.trim(),
+      wallet_type: accWallet,
+      name_aliases: aliases,
+      phone_last_digits: cleanDigits,
+      auto_reconcile: accAutoReconcile,
+      is_active: true,
+    });
+
+    if (error) {
+      setStatusMsg(`Error guardando cuenta destino: ${error.message}`);
+    } else {
+      setAccLabel('');
+      setAccAliases('');
+      setAccLastDigits('');
+      setAccAutoReconcile(true);
+      setStatusMsg('Cuenta destino agregada correctamente.');
+      fetchAll();
+    }
+  }
+
+  async function handleToggleDestAccount(acc: DestinationAccount) {
+    await supabase
+      .from('destination_accounts')
+      .update({ auto_reconcile: !acc.auto_reconcile })
+      .eq('id', acc.id);
+    fetchAll();
+  }
+
+  async function handleDeleteDestAccount(id: string) {
+    await supabase.from('destination_accounts').delete().eq('id', id);
+    fetchAll();
+  }
+
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
     groups.forEach((g) => map.set(g.id, g.name));
     return map;
   }, [groups]);
+
+  const accountMap = useMemo(() => {
+    const map = new Map<string, DestinationAccount>();
+    destAccounts.forEach((a) => map.set(a.id, a));
+    return map;
+  }, [destAccounts]);
 
   const filteredPayments = payments.filter((p) => {
     if (!yapeSearch.trim()) return true;
@@ -824,6 +902,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                   {[
                     { k: 'all', l: 'Todos' },
                     { k: 'matched', l: 'Validados' },
+                    { k: 'external_account', l: 'Otras Cuentas' },
                     { k: 'needs_review', l: 'Por Revisar' },
                     { k: 'not_found', l: 'No Encontrados' },
                     { k: 'duplicate', l: 'Duplicados' },
@@ -860,6 +939,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                       {filteredVouchers.map((v) => {
                         const badge = VOUCHER_BADGE[v.status];
                         const sourceLabel = v.group_id ? groupNameMap.get(v.group_id) || 'Grupo WA' : 'Manual';
+                        const destAccount = v.destination_account_id ? accountMap.get(v.destination_account_id) : null;
                         const isLowConfidence = v.ai_confidence !== null && Number(v.ai_confidence) < 0.7;
                         return (
                           <tr key={v.id} className="hover:bg-slate-50">
@@ -895,10 +975,19 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                               </button>
                             </td>
                             <td className="px-4 py-3">
-                              <span className="mr-2 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-bold text-slate-700">
-                                {v.origin_wallet || 'N/A'}
-                              </span>
-                              <span className="font-medium text-slate-900">{v.sender_name || '—'}</span>
+                              <div>
+                                <span className="mr-2 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-bold text-slate-700">
+                                  {v.origin_wallet || 'N/A'}
+                                </span>
+                                <span className="font-medium text-slate-900">
+                                  {v.destination_name || v.sender_name || '—'}
+                                </span>
+                              </div>
+                              {destAccount && (
+                                <div className="mt-0.5 text-[11px] font-medium text-indigo-700">
+                                  Cuenta: {destAccount.label}
+                                </div>
+                              )}
                             </td>
                             <td className="px-4 py-3 font-bold text-slate-900">
                               {v.amount !== null ? `S/ ${Number(v.amount).toFixed(2)}` : '—'}
@@ -917,6 +1006,9 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                                   <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
                                     <AlertTriangle className="h-3 w-3" /> Baja nitidez ({Math.round(Number(v.ai_confidence) * 100)}%)
                                   </span>
+                                )}
+                                {!isLowConfidence && v.notes && v.status === 'needs_review' && (
+                                  <span className="max-w-[200px] text-[11px] text-amber-700">{v.notes}</span>
                                 )}
                               </div>
                             </td>
@@ -1289,6 +1381,120 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                     {groups.length === 0 && (
                       <p className="text-xs text-slate-400">
                         Cuando conectes WhatsApp por QR, tus grupos aparecerán aquí automáticamente.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Cuentas Destino (Yape Principal / Plin Secundario) */}
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
+                  <h2 className="text-base font-bold text-slate-900">
+                    Cuentas Destino (Yape Principal / Plin Opcional)
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Configura aquí los nombres y últimos dígitos tal como salen en los comprobantes. Las cuentas con{' '}
+                    <strong>Conciliar con APK</strong> se cruzan automáticamente; las secundarias quedan registradas como{' '}
+                    <strong>OTRA CUENTA</strong> sin generar falsas alertas.
+                  </p>
+
+                  <form onSubmit={handleAddDestinationAccount} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                    <input
+                      type="text"
+                      required
+                      value={accLabel}
+                      onChange={(e) => setAccLabel(e.target.value)}
+                      placeholder="Etiqueta (ej: Yape Principal)"
+                      className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                    />
+                    <select
+                      value={accWallet}
+                      onChange={(e) => setAccWallet(e.target.value as DestinationAccount['wallet_type'])}
+                      className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                    >
+                      <option value="YAPE">YAPE</option>
+                      <option value="PLIN">PLIN</option>
+                      <option value="BANCO">BANCO</option>
+                      <option value="OTRO">OTRO</option>
+                    </select>
+                    <input
+                      type="text"
+                      required
+                      value={accAliases}
+                      onChange={(e) => setAccAliases(e.target.value)}
+                      placeholder="Nombres/alias (separados por coma)"
+                      className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                    />
+                    <input
+                      type="text"
+                      maxLength={4}
+                      value={accLastDigits}
+                      onChange={(e) => setAccLastDigits(e.target.value.replace(/\D/g, ''))}
+                      placeholder="Últimos 3-4 dígitos (opcional)"
+                      className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-1.5 text-xs text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={accAutoReconcile}
+                          onChange={(e) => setAccAutoReconcile(e.target.checked)}
+                        />
+                        Conciliar APK
+                      </label>
+                      <button
+                        type="submit"
+                        className="rounded-lg bg-purple-600 px-3 py-2 text-xs font-semibold text-white hover:bg-purple-500"
+                      >
+                        Agregar
+                      </button>
+                    </div>
+                  </form>
+
+                  <div className="mt-4 space-y-2">
+                    {destAccounts.map((acc) => (
+                      <div
+                        key={acc.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50 p-3 text-xs"
+                      >
+                        <div>
+                          <span className="mr-2 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
+                            {acc.wallet_type}
+                          </span>
+                          <span className="font-bold text-slate-900">{acc.label}</span>
+                          {acc.phone_last_digits && (
+                            <span className="ml-2 font-mono text-slate-500">···{acc.phone_last_digits}</span>
+                          )}
+                          <p className="mt-0.5 text-[11px] text-slate-500">
+                            Alias: {acc.name_aliases.join(', ')}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleDestAccount(acc)}
+                            className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                              acc.auto_reconcile
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-indigo-100 text-indigo-800'
+                            }`}
+                          >
+                            {acc.auto_reconcile ? 'Principal (Concilia APK)' : 'Secundaria (Solo registro)'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteDestAccount(acc.id)}
+                            className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                            title="Eliminar cuenta"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                    {destAccounts.length === 0 && (
+                      <p className="text-xs text-slate-400">
+                        Sin cuentas configuradas todavía (actualmente todos los vouchers se intentan conciliar con el APK).
                       </p>
                     )}
                   </div>
