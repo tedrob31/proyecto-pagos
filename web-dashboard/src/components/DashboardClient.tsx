@@ -96,6 +96,22 @@ function toPeruDateStr(input: Date | string): string {
   }).format(date);
 }
 
+function formatPeruDateTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleString('es-PE', {
+      timeZone: 'America/Lima',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+  } catch {
+    return iso;
+  }
+}
+
 function normalizePeruPhone(input: string): string | null {
   const match = input.match(/(?<!\d)(?:\+?51[\s.\-()]*)?(9(?:[\s.\-]*\d){8})(?!\d)/);
   if (!match) return null;
@@ -172,10 +188,13 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
 
   // Filtros y modales
   const [yapeSearch, setYapeSearch] = useState('');
+  const [yapePage, setYapePage] = useState(1);
   const [voucherFilter, setVoucherFilter] = useState<string>('all');
   const [voucherGroupFilter, setVoucherGroupFilter] = useState<string>('all');
   const [voucherSearch, setVoucherSearch] = useState('');
+  const [voucherPage, setVoucherPage] = useState(1);
   const [syncingGroups, setSyncingGroups] = useState(false);
+  const PAGE_SIZE = 20;
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [matchingVoucher, setMatchingVoucher] = useState<Voucher | null>(null);
   const [selectedPaymentId, setSelectedPaymentId] = useState<string>('');
@@ -220,8 +239,8 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   const fetchAll = useCallback(async () => {
     const [dRes, pRes, vRes, eRes, sRes, gRes, waRes, daRes] = await Promise.all([
       supabase.from('devices').select('*').order('created_at', { ascending: false }),
-      supabase.from('yape_payments').select('*').order('received_at', { ascending: false }).limit(200),
-      supabase.from('vouchers').select('*').order('created_at', { ascending: false }).limit(200),
+      supabase.from('yape_payments').select('*').order('received_at', { ascending: false }).limit(500),
+      supabase.from('vouchers').select('*').order('created_at', { ascending: false }).limit(500),
       supabase.from('expenses').select('*').order('expense_at', { ascending: false }).limit(150),
       supabase.from('cash_sessions').select('*').order('opened_at', { ascending: false }).limit(20),
       supabase.from('whatsapp_groups').select('*').order('name', { ascending: true }),
@@ -656,6 +675,20 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     );
   });
 
+  const yapeTotalPages = Math.max(1, Math.ceil(filteredPayments.length / PAGE_SIZE));
+  const safeYapePage = Math.min(yapePage, yapeTotalPages);
+  const paginatedPayments = filteredPayments.slice(
+    (safeYapePage - 1) * PAGE_SIZE,
+    safeYapePage * PAGE_SIZE
+  );
+
+  const voucherTotalPages = Math.max(1, Math.ceil(filteredVouchers.length / PAGE_SIZE));
+  const safeVoucherPage = Math.min(voucherPage, voucherTotalPages);
+  const paginatedVouchers = filteredVouchers.slice(
+    (safeVoucherPage - 1) * PAGE_SIZE,
+    safeVoucherPage * PAGE_SIZE
+  );
+
   const unmatchedPayments = payments.filter((p) => p.match_status === 'unmatched');
 
   return (
@@ -801,7 +834,10 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                   <input
                     type="text"
                     value={yapeSearch}
-                    onChange={(e) => setYapeSearch(e.target.value)}
+                    onChange={(e) => {
+                      setYapeSearch(e.target.value);
+                      setYapePage(1);
+                    }}
                     placeholder="Buscar por nombre, monto o código de seguridad..."
                     className="w-full max-w-md rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm focus:border-purple-500 focus:outline-none"
                   />
@@ -827,7 +863,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {filteredPayments.map((p) => {
+                      {paginatedPayments.map((p) => {
                         const matchedVoucher = matchedVoucherByPaymentId.get(p.id) || null;
                         const matchedGroup = matchedVoucher?.group_id
                           ? groupNameMap.get(matchedVoucher.group_id) || 'Grupo WA'
@@ -901,6 +937,36 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                     </tbody>
                   </table>
                 </div>
+
+                {filteredPayments.length > PAGE_SIZE && (
+                  <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600">
+                    <span>
+                      Mostrando {(safeYapePage - 1) * PAGE_SIZE + 1}–
+                      {Math.min(safeYapePage * PAGE_SIZE, filteredPayments.length)} de {filteredPayments.length} pagos
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={safeYapePage <= 1}
+                        onClick={() => setYapePage((p) => Math.max(1, p - 1))}
+                        className="rounded-lg border border-slate-200 px-3 py-1 font-semibold hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        Anterior
+                      </button>
+                      <span className="font-semibold text-slate-800">
+                        {safeYapePage} / {yapeTotalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safeYapePage >= yapeTotalPages}
+                        onClick={() => setYapePage((p) => Math.min(yapeTotalPages, p + 1))}
+                        className="rounded-lg border border-slate-200 px-3 py-1 font-semibold hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        Siguiente
+                      </button>
+                    </div>
+                  </div>
+                )}
               </section>
             )}
 
@@ -914,7 +980,10 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                       <input
                         type="text"
                         value={voucherSearch}
-                        onChange={(e) => setVoucherSearch(e.target.value)}
+                        onChange={(e) => {
+                          setVoucherSearch(e.target.value);
+                          setVoucherPage(1);
+                        }}
                         placeholder="Buscar por celular (954670291 o +51...), nombre o monto..."
                         className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-3.5 text-sm focus:border-purple-500 focus:outline-none"
                       />
@@ -922,7 +991,10 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
 
                     <select
                       value={voucherGroupFilter}
-                      onChange={(e) => setVoucherGroupFilter(e.target.value)}
+                      onChange={(e) => {
+                        setVoucherGroupFilter(e.target.value);
+                        setVoucherPage(1);
+                      }}
                       className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 focus:border-purple-500 focus:outline-none"
                     >
                       <option value="all">Todos los grupos</option>
@@ -954,7 +1026,10 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                   ].map((f) => (
                     <button
                       key={f.k}
-                      onClick={() => setVoucherFilter(f.k)}
+                      onClick={() => {
+                        setVoucherFilter(f.k);
+                        setVoucherPage(1);
+                      }}
                       className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
                         voucherFilter === f.k
                           ? 'bg-slate-900 text-white'
@@ -975,13 +1050,13 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                         <th className="px-4 py-3">Celular Cliente</th>
                         <th className="px-4 py-3">Billetera / Remitente</th>
                         <th className="px-4 py-3">Monto</th>
-                        <th className="px-4 py-3">Cód / N° Op.</th>
+                        <th className="px-4 py-3">Cód / Op. / Fecha Voucher</th>
                         <th className="px-4 py-3">Estado</th>
                         <th className="px-4 py-3 text-right">Acciones</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {filteredVouchers.map((v) => {
+                      {paginatedVouchers.map((v) => {
                         const badge = VOUCHER_BADGE[v.status];
                         const sourceLabel = v.group_id ? groupNameMap.get(v.group_id) || 'Grupo WA' : 'Manual';
                         const destAccount = v.destination_account_id ? accountMap.get(v.destination_account_id) : null;
@@ -1037,10 +1112,17 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                             <td className="px-4 py-3 font-bold text-slate-900">
                               {v.amount !== null ? `S/ ${Number(v.amount).toFixed(2)}` : '—'}
                             </td>
-                            <td className="px-4 py-3 font-mono text-xs text-slate-600">
-                              {v.security_code ? `Cód: ${v.security_code}` : ''}
-                              {v.security_code && v.operation_number ? ' · ' : ''}
-                              {v.operation_number ? `Op: ${v.operation_number}` : !v.security_code ? '—' : ''}
+                            <td className="px-4 py-3 text-xs text-slate-600">
+                              <div className="font-mono">
+                                {v.security_code ? `Cód: ${v.security_code}` : ''}
+                                {v.security_code && v.operation_number ? ' · ' : ''}
+                                {v.operation_number ? `Op: ${v.operation_number}` : !v.security_code ? '—' : ''}
+                              </div>
+                              {v.voucher_datetime && (
+                                <div className="mt-0.5 text-[11px] font-medium text-slate-500">
+                                  Voucher: {formatPeruDateTime(v.voucher_datetime)}
+                                </div>
+                              )}
                             </td>
                             <td className="px-4 py-3">
                               <div className="flex flex-col items-start gap-1">
@@ -1093,6 +1175,36 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                     </tbody>
                   </table>
                 </div>
+
+                {filteredVouchers.length > PAGE_SIZE && (
+                  <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600">
+                    <span>
+                      Mostrando {(safeVoucherPage - 1) * PAGE_SIZE + 1}–
+                      {Math.min(safeVoucherPage * PAGE_SIZE, filteredVouchers.length)} de {filteredVouchers.length} vouchers
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={safeVoucherPage <= 1}
+                        onClick={() => setVoucherPage((p) => Math.max(1, p - 1))}
+                        className="rounded-lg border border-slate-200 px-3 py-1 font-semibold hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        Anterior
+                      </button>
+                      <span className="font-semibold text-slate-800">
+                        {safeVoucherPage} / {voucherTotalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safeVoucherPage >= voucherTotalPages}
+                        onClick={() => setVoucherPage((p) => Math.min(voucherTotalPages, p + 1))}
+                        className="rounded-lg border border-slate-200 px-3 py-1 font-semibold hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        Siguiente
+                      </button>
+                    </div>
+                  </div>
+                )}
               </section>
             )}
 
