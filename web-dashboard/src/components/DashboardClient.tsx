@@ -5,6 +5,8 @@ import { useRouter } from 'next/navigation';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   AlertTriangle,
+  Ban,
+  BarChart3,
   Battery,
   CheckCircle2,
   Eye,
@@ -18,6 +20,7 @@ import {
   Smartphone,
   Trash2,
   Upload,
+  Users,
   Wallet,
   MessageSquare,
   X,
@@ -28,8 +31,9 @@ interface Profile {
   id: string;
   email: string | null;
   full_name: string | null;
-  role: 'admin' | 'cajero' | 'auditor';
+  role: 'admin' | 'cajero' | 'auditor' | 'asesora';
   is_active: boolean;
+  assigned_group_ids?: string[];
 }
 
 interface Device {
@@ -172,7 +176,16 @@ interface WhatsAppSession {
   updated_at: string;
 }
 
-type TabKey = 'yape' | 'vouchers' | 'caja' | 'config';
+type TabKey = 'yape' | 'vouchers' | 'caja' | 'metricas' | 'config';
+
+function isCountableVoucher(v: Voucher): boolean {
+  return v.status !== 'duplicate' && v.status !== 'discarded' && v.amount !== null && Number(v.amount) > 0;
+}
+
+function addDaysPeru(daysOffset: number): string {
+  const d = new Date(Date.now() + daysOffset * 24 * 60 * 60 * 1000);
+  return toPeruDateStr(d);
+}
 
 const VOUCHER_BADGE: Record<Voucher['status'], { label: string; cls: string }> = {
   matched: { label: 'VALIDADO', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
@@ -186,7 +199,8 @@ const VOUCHER_BADGE: Record<Voucher['status'], { label: string; cls: string }> =
 export default function DashboardClient({ profile }: { profile: Profile }) {
   const router = useRouter();
   const supabase = useMemo(() => createClient(), []);
-  const [tab, setTab] = useState<TabKey>('yape');
+  const isAsesora = profile.role === 'asesora';
+  const [tab, setTab] = useState<TabKey>(isAsesora ? 'vouchers' : 'yape');
   const [loading, setLoading] = useState(true);
 
   const [devices, setDevices] = useState<Device[]>([]);
@@ -197,6 +211,13 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   const [groups, setGroups] = useState<WhatsAppGroup[]>([]);
   const [waSession, setWaSession] = useState<WhatsAppSession | null>(null);
   const [destAccounts, setDestAccounts] = useState<DestinationAccount[]>([]);
+  const [allProfiles, setAllProfiles] = useState<Profile[]>([]);
+
+  // Fechas para Asesora y Metricas Admin
+  const initialToday = toPeruDateStr(new Date());
+  const [advisorDate, setAdvisorDate] = useState<string>(initialToday);
+  const [metricsFrom, setMetricsFrom] = useState<string>(initialToday);
+  const [metricsTo, setMetricsTo] = useState<string>(initialToday);
 
   // Filtros y modales
   const [yapeSearch, setYapeSearch] = useState('');
@@ -250,15 +271,26 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   const [accAutoReconcile, setAccAutoReconcile] = useState(true);
 
   const fetchAll = useCallback(async () => {
-    const [dRes, pRes, vRes, eRes, sRes, gRes, waRes, daRes] = await Promise.all([
-      supabase.from('devices').select('*').order('created_at', { ascending: false }),
-      supabase.from('yape_payments').select('*').order('received_at', { ascending: false }).limit(500),
-      supabase.from('vouchers').select('*').order('created_at', { ascending: false }).limit(500),
-      supabase.from('expenses').select('*').order('expense_at', { ascending: false }).limit(150),
-      supabase.from('cash_sessions').select('*').order('opened_at', { ascending: false }).limit(20),
+    const [dRes, pRes, vRes, eRes, sRes, gRes, waRes, daRes, profRes] = await Promise.all([
+      isAsesora
+        ? Promise.resolve({ data: null })
+        : supabase.from('devices').select('*').order('created_at', { ascending: false }),
+      isAsesora
+        ? Promise.resolve({ data: null })
+        : supabase.from('yape_payments').select('*').order('received_at', { ascending: false }).limit(1000),
+      supabase.from('vouchers').select('*').order('created_at', { ascending: false }).limit(1000),
+      isAsesora
+        ? Promise.resolve({ data: null })
+        : supabase.from('expenses').select('*').order('expense_at', { ascending: false }).limit(200),
+      isAsesora
+        ? Promise.resolve({ data: null })
+        : supabase.from('cash_sessions').select('*').order('opened_at', { ascending: false }).limit(20),
       supabase.from('whatsapp_groups').select('*').order('name', { ascending: true }),
       supabase.from('whatsapp_session_state').select('*').eq('id', 'default').maybeSingle(),
       supabase.from('destination_accounts').select('*').order('auto_reconcile', { ascending: false }).order('created_at', { ascending: true }),
+      profile.role === 'admin'
+        ? supabase.from('profiles').select('id, email, full_name, role, is_active, assigned_group_ids').order('created_at', { ascending: true })
+        : Promise.resolve({ data: null }),
     ]);
 
     if (dRes.data) setDevices(dRes.data as Device[]);
@@ -269,8 +301,9 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     if (gRes.data) setGroups(gRes.data as WhatsAppGroup[]);
     if (waRes.data) setWaSession(waRes.data as WhatsAppSession);
     if (daRes.data) setDestAccounts(daRes.data as DestinationAccount[]);
+    if (profRes.data) setAllProfiles(profRes.data as Profile[]);
     setLoading(false);
-  }, [supabase]);
+  }, [supabase, isAsesora, profile.role]);
 
   useEffect(() => {
     fetchAll();
@@ -668,6 +701,38 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     fetchAll();
   }
 
+  async function handleDiscardVoucher(v: Voucher) {
+    const reason = window.prompt(
+      `¿Descartar este voucher de S/ ${Number(v.amount ?? 0).toFixed(2)}? Ya no sumará en las métricas.\nMotivo (opcional):`,
+      'Descartado por administrador'
+    );
+    if (reason === null) return;
+    const { error } = await supabase.rpc('discard_voucher', {
+      p_voucher_id: v.id,
+      p_reason: reason.trim() || null,
+    });
+    if (error) {
+      setStatusMsg(`Error descartando voucher: ${error.message}`);
+    } else {
+      setStatusMsg('Voucher marcado como DESCARTADO (excluido de las sumas).');
+      fetchAll();
+    }
+  }
+
+  async function handleUpdateUserProfile(userId: string, patch: Partial<Profile>) {
+    const { error } = await supabase.from('profiles').update(patch).eq('id', userId);
+    if (error) setStatusMsg(`Error actualizando usuario: ${error.message}`);
+    else fetchAll();
+  }
+
+  async function handleToggleUserGroup(user: Profile, groupId: string) {
+    const current = user.assigned_group_ids || [];
+    const next = current.includes(groupId)
+      ? current.filter((id) => id !== groupId)
+      : [...current, groupId];
+    await handleUpdateUserProfile(user.id, { assigned_group_ids: next });
+  }
+
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
     groups.forEach((g) => map.set(g.id, g.name));
@@ -699,6 +764,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   });
 
   const filteredVouchers = vouchers.filter((v) => {
+    if (isAsesora && advisorDate && toPeruDateStr(v.created_at) !== advisorDate) return false;
     if (voucherFilter !== 'all' && v.status !== voucherFilter) return false;
     if (voucherGroupFilter === 'manual' && v.group_id !== null) return false;
     if (voucherGroupFilter !== 'all' && voucherGroupFilter !== 'manual' && v.group_id !== voucherGroupFilter) {
@@ -734,6 +800,123 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
 
   const unmatchedPayments = payments.filter((p) => p.match_status === 'unmatched');
 
+  // Resumen del dia/fecha para Asesora (excluye duplicados y descartados)
+  const advisorDateVouchers = useMemo(() => {
+    return vouchers.filter((v) => !advisorDate || toPeruDateStr(v.created_at) === advisorDate);
+  }, [vouchers, advisorDate]);
+
+  const advisorStats = useMemo(() => {
+    let totalCountable = 0;
+    let validados = 0;
+    let otrasCuentas = 0;
+    let pendientes = 0;
+    let opsCountable = 0;
+    let excludedCount = 0;
+
+    for (const v of advisorDateVouchers) {
+      const amt = Number(v.amount ?? 0);
+      if (!isCountableVoucher(v)) {
+        excludedCount += 1;
+        continue;
+      }
+      totalCountable += amt;
+      opsCountable += 1;
+      if (v.status === 'matched') validados += amt;
+      else if (v.status === 'external_account') otrasCuentas += amt;
+      else pendientes += amt;
+    }
+    return { totalCountable, validados, otrasCuentas, pendientes, opsCountable, excludedCount };
+  }, [advisorDateVouchers]);
+
+  // Metricas Admin por rango de fechas (hora Peru)
+  const metricsData = useMemo(() => {
+    const inRangeVouchers = vouchers.filter((v) => {
+      const d = toPeruDateStr(v.created_at);
+      return (!metricsFrom || d >= metricsFrom) && (!metricsTo || d <= metricsTo);
+    });
+    const inRangePayments = payments.filter((p) => {
+      const d = toPeruDateStr(p.received_at);
+      return (!metricsFrom || d >= metricsFrom) && (!metricsTo || d <= metricsTo);
+    });
+
+    let totalVouchersAmt = 0;
+    let totalVouchersOps = 0;
+    let matchedAmt = 0;
+    let externalAmt = 0;
+    let pendingAmt = 0;
+    let excludedCount = 0;
+    let excludedAmt = 0;
+
+    const byGroup = new Map<
+      string,
+      { name: string; ops: number; matched: number; external: number; pending: number; excluded: number; total: number }
+    >();
+    const byAccount = new Map<string, { label: string; wallet: string; ops: number; total: number }>();
+
+    for (const v of inRangeVouchers) {
+      const amt = Number(v.amount ?? 0);
+      const gKey = v.group_id || 'manual';
+      const gName = v.group_id ? groupNameMap.get(v.group_id) || 'Grupo WA' : 'Ingreso Manual';
+      if (!byGroup.has(gKey)) {
+        byGroup.set(gKey, { name: gName, ops: 0, matched: 0, external: 0, pending: 0, excluded: 0, total: 0 });
+      }
+      const gRow = byGroup.get(gKey)!;
+
+      if (!isCountableVoucher(v)) {
+        excludedCount += 1;
+        excludedAmt += amt;
+        gRow.excluded += 1;
+        continue;
+      }
+
+      totalVouchersAmt += amt;
+      totalVouchersOps += 1;
+      gRow.ops += 1;
+      gRow.total += amt;
+
+      if (v.status === 'matched') {
+        matchedAmt += amt;
+        gRow.matched += amt;
+      } else if (v.status === 'external_account') {
+        externalAmt += amt;
+        gRow.external += amt;
+      } else {
+        pendingAmt += amt;
+        gRow.pending += amt;
+      }
+
+      const acc = v.destination_account_id ? accountMap.get(v.destination_account_id) : null;
+      const accKey = acc ? acc.id : 'unassigned';
+      if (!byAccount.has(accKey)) {
+        byAccount.set(accKey, {
+          label: acc ? acc.label : 'Sin cuenta asignada',
+          wallet: acc ? acc.wallet_type : v.origin_wallet || 'OTRO',
+          ops: 0,
+          total: 0,
+        });
+      }
+      const aRow = byAccount.get(accKey)!;
+      aRow.ops += 1;
+      aRow.total += amt;
+    }
+
+    const totalYapeReal = inRangePayments.reduce((acc, p) => acc + Number(p.amount), 0);
+
+    return {
+      totalVouchersAmt,
+      totalVouchersOps,
+      matchedAmt,
+      externalAmt,
+      pendingAmt,
+      excludedCount,
+      excludedAmt,
+      totalYapeReal,
+      totalYapeOps: inRangePayments.length,
+      byGroup: Array.from(byGroup.values()).sort((a, b) => b.total - a.total),
+      byAccount: Array.from(byAccount.values()).sort((a, b) => b.total - a.total),
+    };
+  }, [vouchers, payments, metricsFrom, metricsTo, groupNameMap, accountMap]);
+
   return (
     <div className="min-h-screen bg-slate-50">
       {/* Header */}
@@ -752,7 +935,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
           </div>
 
           <div className="flex items-center gap-3">
-            {primaryDevice && (
+            {!isAsesora && primaryDevice && (
               <div
                 className={`hidden items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium sm:flex ${
                   isDeviceOnline
@@ -799,86 +982,147 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
         )}
 
         {/* KPIs */}
-        <section className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-            <p className="text-xs font-medium text-slate-500">Yape Recibido Hoy</p>
-            <p className="mt-1 text-2xl font-bold text-slate-900">S/ {totalYapeToday.toFixed(2)}</p>
-            <p className="mt-1 text-xs text-emerald-600">
-              Conciliado: S/ {matchedYapeToday.toFixed(2)} ({todayPayments.length} ops)
-            </p>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-            <p className="text-xs font-medium text-slate-500">Vouchers por Revisar</p>
-            <p className="mt-1 text-2xl font-bold text-amber-600">{pendingVouchersCount}</p>
-            <p className="mt-1 text-xs text-red-600">Duplicados bloqueados: {duplicateVouchersCount}</p>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-            <p className="text-xs font-medium text-slate-500">Salidas / Egresos Hoy</p>
-            <p className="mt-1 text-2xl font-bold text-slate-900">S/ {todayExpensesTotal.toFixed(2)}</p>
-            <p className="mt-1 text-xs text-slate-500">
-              Caja: {openSession ? 'Abierta' : 'Cerrada'}
-            </p>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-            <p className="text-xs font-medium text-slate-500">WhatsApp Worker</p>
-            <p
-              className={`mt-1 text-lg font-bold ${
-                isWaHealthy
-                  ? 'text-emerald-700'
-                  : waSession?.status === 'qr_ready'
-                  ? 'text-amber-600'
-                  : 'text-red-600'
-              }`}
-            >
-              {isWaHealthy
-                ? 'Conectado'
-                : waSession?.status === 'connected'
-                ? 'Sin ping (>5m)'
-                : waSession?.status === 'qr_ready'
-                ? 'QR Listo'
-                : 'Desconectado'}
-            </p>
-            <p className="mt-1 text-xs text-slate-500">
-              {waSession?.connected_phone || 'Configura en pestaña Config'}
-              {waSession?.updated_at ? ` · Ping ${new Date(waSession.updated_at).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}` : ''}
-            </p>
-            {hasRecentWaError && (
-              <p className="mt-1 truncate text-[11px] font-medium text-amber-700" title={waSession?.last_error || ''}>
-                ⚠ {waSession?.last_error}
+        {isAsesora ? (
+          <section className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-slate-800">Resumen de mis grupos asignados</h2>
+                <p className="text-xs text-slate-500">
+                  Duplicados y descartados no suman en el total.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="date"
+                  value={advisorDate}
+                  onChange={(e) => {
+                    setAdvisorDate(e.target.value);
+                    setVoucherPage(1);
+                  }}
+                  className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700"
+                />
+                {advisorDate && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdvisorDate('');
+                      setVoucherPage(1);
+                    }}
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                  >
+                    Ver todas
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+              <div className="rounded-2xl border border-purple-200 bg-purple-50/50 p-4 shadow-sm">
+                <p className="text-xs font-medium text-purple-700">Total Contabilizado</p>
+                <p className="mt-1 text-2xl font-bold text-purple-950">S/ {advisorStats.totalCountable.toFixed(2)}</p>
+                <p className="mt-1 text-xs text-purple-700">{advisorStats.opsCountable} pagos válidos</p>
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <p className="text-xs font-medium text-slate-500">Validados (Yape Principal)</p>
+                <p className="mt-1 text-2xl font-bold text-emerald-700">S/ {advisorStats.validados.toFixed(2)}</p>
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <p className="text-xs font-medium text-slate-500">Otras Cuentas (Plin/Banco)</p>
+                <p className="mt-1 text-2xl font-bold text-indigo-700">S/ {advisorStats.otrasCuentas.toFixed(2)}</p>
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <p className="text-xs font-medium text-slate-500">Por Revisar / No Encontrados</p>
+                <p className="mt-1 text-2xl font-bold text-amber-600">S/ {advisorStats.pendientes.toFixed(2)}</p>
+                <p className="mt-1 text-xs text-slate-500">Excluidos (dup/desc): {advisorStats.excludedCount}</p>
+              </div>
+            </div>
+          </section>
+        ) : (
+          <section className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              <p className="text-xs font-medium text-slate-500">Yape Recibido Hoy</p>
+              <p className="mt-1 text-2xl font-bold text-slate-900">S/ {totalYapeToday.toFixed(2)}</p>
+              <p className="mt-1 text-xs text-emerald-600">
+                Conciliado: S/ {matchedYapeToday.toFixed(2)} ({todayPayments.length} ops)
               </p>
-            )}
-          </div>
-        </section>
+            </div>
 
-        {/* Tabs */}
-        <nav className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
-          {[
-            { key: 'yape', label: 'Monitor Yape', icon: Smartphone },
-            { key: 'vouchers', label: 'Vouchers WhatsApp', icon: MessageSquare },
-            { key: 'caja', label: 'Salidas y Cuadre', icon: Wallet },
-            ...(profile.role === 'admin' ? [{ key: 'config', label: 'Configuración', icon: Settings }] : []),
-          ].map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.key;
-            return (
-              <button
-                key={item.key}
-                onClick={() => setTab(item.key as TabKey)}
-                className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition ${
-                  active
-                    ? 'bg-purple-600 text-white shadow-sm'
-                    : 'bg-white text-slate-600 hover:bg-slate-100'
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              <p className="text-xs font-medium text-slate-500">Vouchers por Revisar</p>
+              <p className="mt-1 text-2xl font-bold text-amber-600">{pendingVouchersCount}</p>
+              <p className="mt-1 text-xs text-red-600">Duplicados bloqueados: {duplicateVouchersCount}</p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              <p className="text-xs font-medium text-slate-500">Salidas / Egresos Hoy</p>
+              <p className="mt-1 text-2xl font-bold text-slate-900">S/ {todayExpensesTotal.toFixed(2)}</p>
+              <p className="mt-1 text-xs text-slate-500">
+                Caja: {openSession ? 'Abierta' : 'Cerrada'}
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              <p className="text-xs font-medium text-slate-500">WhatsApp Worker</p>
+              <p
+                className={`mt-1 text-lg font-bold ${
+                  isWaHealthy
+                    ? 'text-emerald-700'
+                    : waSession?.status === 'qr_ready'
+                    ? 'text-amber-600'
+                    : 'text-red-600'
                 }`}
               >
-                <Icon className="h-4 w-4" />
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
+                {isWaHealthy
+                  ? 'Conectado'
+                  : waSession?.status === 'connected'
+                  ? 'Sin ping (>5m)'
+                  : waSession?.status === 'qr_ready'
+                  ? 'QR Listo'
+                  : 'Desconectado'}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                {waSession?.connected_phone || 'Configura en pestaña Config'}
+                {waSession?.updated_at ? ` · Ping ${new Date(waSession.updated_at).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}` : ''}
+              </p>
+              {hasRecentWaError && (
+                <p className="mt-1 truncate text-[11px] font-medium text-amber-700" title={waSession?.last_error || ''}>
+                  ⚠ {waSession?.last_error}
+                </p>
+              )}
+            </div>
+          </section>
+        )}
+
+        {/* Tabs */}
+        {!isAsesora && (
+          <nav className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+            {[
+              { key: 'yape', label: 'Monitor Yape', icon: Smartphone },
+              { key: 'vouchers', label: 'Vouchers WhatsApp', icon: MessageSquare },
+              { key: 'caja', label: 'Salidas y Cuadre', icon: Wallet },
+              ...(['admin', 'auditor'].includes(profile.role)
+                ? [{ key: 'metricas', label: 'Métricas', icon: BarChart3 }]
+                : []),
+              ...(profile.role === 'admin' ? [{ key: 'config', label: 'Configuración', icon: Settings }] : []),
+            ].map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.key;
+              return (
+                <button
+                  key={item.key}
+                  onClick={() => setTab(item.key as TabKey)}
+                  className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition ${
+                    active
+                      ? 'bg-purple-600 text-white shadow-sm'
+                      : 'bg-white text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+        )}
 
         {loading ? (
           <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center text-sm text-slate-500">
@@ -1066,12 +1310,14 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                     </select>
                   </div>
 
-                  <button
-                    onClick={() => setShowManualVoucherModal(true)}
-                    className="flex items-center gap-1.5 rounded-xl bg-purple-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-purple-500"
-                  >
-                    <Plus className="h-4 w-4" /> Registrar Voucher Manual
-                  </button>
+                  {!isAsesora && (
+                    <button
+                      onClick={() => setShowManualVoucherModal(true)}
+                      className="flex items-center gap-1.5 rounded-xl bg-purple-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-purple-500"
+                    >
+                      <Plus className="h-4 w-4" /> Registrar Voucher Manual
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap gap-2">
@@ -1082,6 +1328,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                     { k: 'needs_review', l: 'Por Revisar' },
                     { k: 'not_found', l: 'No Encontrados' },
                     { k: 'duplicate', l: 'Duplicados' },
+                    { k: 'discarded', l: 'Descartados' },
                   ].map((f) => (
                     <button
                       key={f.k}
@@ -1140,18 +1387,31 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                               </span>
                             </td>
                             <td className="px-4 py-3">
-                              <button
-                                onClick={() => handleEditVoucherPhone(v)}
-                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-mono transition ${
-                                  v.customer_phone
-                                    ? 'border-blue-200 bg-blue-50 font-semibold text-blue-800 hover:bg-blue-100'
-                                    : 'border-dashed border-slate-300 text-slate-400 hover:border-slate-400 hover:text-slate-600'
-                                }`}
-                                title="Clic para asignar o editar celular del cliente"
-                              >
-                                <Phone className="h-3 w-3" />
-                                {v.customer_phone || 'Asignar cel.'}
-                              </button>
+                              {isAsesora ? (
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-mono ${
+                                    v.customer_phone
+                                      ? 'border-blue-200 bg-blue-50 font-semibold text-blue-800'
+                                      : 'border-slate-200 text-slate-400'
+                                  }`}
+                                >
+                                  <Phone className="h-3 w-3" />
+                                  {v.customer_phone || '—'}
+                                </span>
+                              ) : (
+                                <button
+                                  onClick={() => handleEditVoucherPhone(v)}
+                                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-mono transition ${
+                                    v.customer_phone
+                                      ? 'border-blue-200 bg-blue-50 font-semibold text-blue-800 hover:bg-blue-100'
+                                      : 'border-dashed border-slate-300 text-slate-400 hover:border-slate-400 hover:text-slate-600'
+                                  }`}
+                                  title="Clic para asignar o editar celular del cliente"
+                                >
+                                  <Phone className="h-3 w-3" />
+                                  {v.customer_phone || 'Asignar cel.'}
+                                </button>
+                              )}
                             </td>
                             <td className="px-4 py-3">
                               <div>
@@ -1208,7 +1468,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                                     <Eye className="h-3.5 w-3.5" /> Foto
                                   </button>
                                 )}
-                                {['needs_review', 'not_found'].includes(v.status) && (
+                                {!isAsesora && ['needs_review', 'not_found'].includes(v.status) && (
                                   <button
                                     onClick={() => {
                                       setMatchingVoucher(v);
@@ -1217,6 +1477,15 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                                     className="rounded-lg bg-purple-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-purple-500"
                                   >
                                     Conciliar
+                                  </button>
+                                )}
+                                {profile.role === 'admin' && v.status !== 'discarded' && (
+                                  <button
+                                    onClick={() => handleDiscardVoucher(v)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
+                                    title="Descartar voucher (no suma en totales)"
+                                  >
+                                    <Ban className="h-3.5 w-3.5" /> Descartar
                                   </button>
                                 )}
                               </div>
@@ -1477,7 +1746,147 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
               </section>
             )}
 
-            {/* TAB 4: CONFIGURACION (ADMIN) */}
+            {/* TAB 4: METRICAS (ADMIN / AUDITOR) */}
+            {tab === 'metricas' && ['admin', 'auditor'].includes(profile.role) && (
+              <section className="space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                  <div className="flex flex-wrap gap-2">
+                    {[
+                      { label: 'Hoy', from: toPeruDateStr(new Date()), to: toPeruDateStr(new Date()) },
+                      { label: 'Ayer', from: addDaysPeru(-1), to: addDaysPeru(-1) },
+                      { label: 'Últimos 7 días', from: addDaysPeru(-6), to: toPeruDateStr(new Date()) },
+                      { label: 'Este mes', from: `${toPeruDateStr(new Date()).slice(0, 7)}-01`, to: toPeruDateStr(new Date()) },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setMetricsFrom(preset.from);
+                          setMetricsTo(preset.to);
+                        }}
+                        className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-purple-50 hover:text-purple-700"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="text-slate-500">Desde:</span>
+                    <input
+                      type="date"
+                      value={metricsFrom}
+                      onChange={(e) => setMetricsFrom(e.target.value)}
+                      className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                    />
+                    <span className="text-slate-500">Hasta:</span>
+                    <input
+                      type="date"
+                      value={metricsTo}
+                      onChange={(e) => setMetricsTo(e.target.value)}
+                      className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                </div>
+
+                {/* Tarjetas de Metricas */}
+                <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+                  <div className="rounded-2xl border border-purple-200 bg-purple-50/50 p-4 shadow-sm">
+                    <p className="text-xs font-medium text-purple-700">Total Vouchers Contabilizados</p>
+                    <p className="mt-1 text-2xl font-bold text-purple-950">S/ {metricsData.totalVouchersAmt.toFixed(2)}</p>
+                    <p className="mt-1 text-xs text-purple-700">{metricsData.totalVouchersOps} pagos válidos</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                    <p className="text-xs font-medium text-slate-500">Yape Real Recibido (APK/Excel)</p>
+                    <p className="mt-1 text-2xl font-bold text-emerald-700">S/ {metricsData.totalYapeReal.toFixed(2)}</p>
+                    <p className="mt-1 text-xs text-slate-500">{metricsData.totalYapeOps} ingresos Yape</p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                    <p className="text-xs font-medium text-slate-500">Validados / Otras Cuentas</p>
+                    <p className="mt-1 text-lg font-bold text-slate-900">
+                      S/ {metricsData.matchedAmt.toFixed(2)} <span className="text-xs font-normal text-slate-400">val.</span>
+                    </p>
+                    <p className="mt-0.5 text-xs font-semibold text-indigo-700">
+                      Otras cuentas: S/ {metricsData.externalAmt.toFixed(2)} · Pend.: S/ {metricsData.pendingAmt.toFixed(2)}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                    <p className="text-xs font-medium text-slate-500">Excluidos (Dup. + Descartados)</p>
+                    <p className="mt-1 text-2xl font-bold text-red-600">{metricsData.excludedCount}</p>
+                    <p className="mt-1 text-xs text-slate-500">No sumados: S/ {metricsData.excludedAmt.toFixed(2)}</p>
+                  </div>
+                </div>
+
+                {/* Tabla por Grupo / Asesora */}
+                <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
+                  <div className="border-b border-slate-100 px-5 py-3">
+                    <h3 className="text-sm font-bold text-slate-900">Resumen por Grupo / Asesora</h3>
+                  </div>
+                  <table className="w-full text-left text-sm">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-500">
+                      <tr>
+                        <th className="px-4 py-3">Grupo / Fuente</th>
+                        <th className="px-4 py-3 text-right">Ops</th>
+                        <th className="px-4 py-3 text-right">Validados</th>
+                        <th className="px-4 py-3 text-right">Otras Cuentas</th>
+                        <th className="px-4 py-3 text-right">Por Revisar / No Enc.</th>
+                        <th className="px-4 py-3 text-right">Excluidos</th>
+                        <th className="px-4 py-3 text-right">Total Grupo</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {metricsData.byGroup.map((row) => (
+                        <tr key={row.name} className="hover:bg-slate-50">
+                          <td className="px-4 py-3 font-semibold text-slate-900">{row.name}</td>
+                          <td className="px-4 py-3 text-right text-slate-600">{row.ops}</td>
+                          <td className="px-4 py-3 text-right font-medium text-emerald-700">S/ {row.matched.toFixed(2)}</td>
+                          <td className="px-4 py-3 text-right font-medium text-indigo-700">S/ {row.external.toFixed(2)}</td>
+                          <td className="px-4 py-3 text-right font-medium text-amber-700">S/ {row.pending.toFixed(2)}</td>
+                          <td className="px-4 py-3 text-right text-xs text-red-600">{row.excluded}</td>
+                          <td className="px-4 py-3 text-right font-bold text-slate-900">S/ {row.total.toFixed(2)}</td>
+                        </tr>
+                      ))}
+                      {metricsData.byGroup.length === 0 && (
+                        <tr>
+                          <td colSpan={7} className="px-4 py-6 text-center text-xs text-slate-400">
+                            Sin vouchers en el rango de fechas seleccionado.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Tabla por Cuenta Destino */}
+                <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
+                  <div className="border-b border-slate-100 px-5 py-3">
+                    <h3 className="text-sm font-bold text-slate-900">Resumen por Cuenta Destino</h3>
+                  </div>
+                  <table className="w-full text-left text-sm">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-500">
+                      <tr>
+                        <th className="px-4 py-3">Cuenta Destino</th>
+                        <th className="px-4 py-3">Billetera</th>
+                        <th className="px-4 py-3 text-right">Ops Válidas</th>
+                        <th className="px-4 py-3 text-right">Total Recibido</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {metricsData.byAccount.map((acc) => (
+                        <tr key={acc.label} className="hover:bg-slate-50">
+                          <td className="px-4 py-3 font-semibold text-slate-900">{acc.label}</td>
+                          <td className="px-4 py-3 text-xs text-slate-500">{acc.wallet}</td>
+                          <td className="px-4 py-3 text-right text-slate-600">{acc.ops}</td>
+                          <td className="px-4 py-3 text-right font-bold text-slate-900">S/ {acc.total.toFixed(2)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+
+            {/* TAB 5: CONFIGURACION (ADMIN) */}
             {tab === 'config' && profile.role === 'admin' && (
               <section className="grid gap-6 lg:grid-cols-2">
                 {/* Dispositivos Android */}
@@ -1732,6 +2141,95 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                         Sin cuentas configuradas todavía (actualmente todos los vouchers se intentan conciliar con el APK).
                       </p>
                     )}
+                  </div>
+                </div>
+
+                {/* Usuarios, Roles y Grupos de Asesoras */}
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
+                  <div className="flex items-center gap-2">
+                    <Users className="h-4 w-4 text-purple-600" />
+                    <h2 className="text-base font-bold text-slate-900">
+                      Usuarios, Roles y Grupos de Asesoras
+                    </h2>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Crea los correos nuevos en <strong>Supabase → Authentication → Users</strong> (con Auto Confirm User).
+                    Aparecerán aquí automáticamente para activarlos, asignarles el rol <strong>Asesora</strong> y marcar sus grupos de WhatsApp.
+                  </p>
+
+                  <div className="mt-4 space-y-3">
+                    {allProfiles.map((u) => (
+                      <div
+                        key={u.id}
+                        className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="font-bold text-slate-900">{u.full_name || u.email}</p>
+                            <p className="text-[11px] text-slate-500">{u.email}</p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <select
+                              value={u.role}
+                              disabled={u.id === profile.id}
+                              onChange={(e) =>
+                                handleUpdateUserProfile(u.id, { role: e.target.value as Profile['role'] })
+                              }
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium disabled:opacity-60"
+                            >
+                              <option value="admin">Admin</option>
+                              <option value="cajero">Cajero</option>
+                              <option value="auditor">Auditor</option>
+                              <option value="asesora">Asesora (Solo sus grupos)</option>
+                            </select>
+
+                            <button
+                              type="button"
+                              disabled={u.id === profile.id}
+                              onClick={() => handleUpdateUserProfile(u.id, { is_active: !u.is_active })}
+                              className={`rounded-full px-3 py-1 text-[11px] font-semibold disabled:opacity-60 ${
+                                u.is_active
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-slate-200 text-slate-600'
+                              }`}
+                            >
+                              {u.is_active ? 'Activo' : 'Inactivo'}
+                            </button>
+                          </div>
+                        </div>
+
+                        {u.role === 'asesora' && (
+                          <div className="mt-3 border-t border-slate-200 pt-2.5">
+                            <p className="mb-1.5 text-[11px] font-semibold text-slate-600">
+                              Grupos asignados a esta asesora:
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              {groups.map((g) => {
+                                const checked = (u.assigned_group_ids || []).includes(g.id);
+                                return (
+                                  <label
+                                    key={g.id}
+                                    className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
+                                      checked
+                                        ? 'border-purple-300 bg-purple-100 font-semibold text-purple-900'
+                                        : 'border-slate-200 bg-white text-slate-600'
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => handleToggleUserGroup(u, g.id)}
+                                    />
+                                    {g.name}
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 </div>
               </section>
