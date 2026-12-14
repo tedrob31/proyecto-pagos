@@ -85,7 +85,7 @@ interface Voucher {
 interface DestinationAccount {
   id: string;
   label: string;
-  wallet_type: 'YAPE' | 'PLIN' | 'BANCO' | 'OTRO';
+  wallet_type: 'YAPE' | 'PLIN' | 'BCP' | 'BBVA' | 'INTERBANK' | 'SCOTIABANK' | 'OTRO';
   name_aliases: string[];
   phone_last_digits: string | null;
   auto_reconcile: boolean;
@@ -275,7 +275,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   // Form cuenta destino (crear o editar)
   const [editingAccId, setEditingAccId] = useState<string | null>(null);
   const [accLabel, setAccLabel] = useState('');
-  const [accWallet, setAccWallet] = useState<'YAPE' | 'PLIN' | 'BANCO' | 'OTRO'>('YAPE');
+  const [accWallet, setAccWallet] = useState<DestinationAccount['wallet_type']>('YAPE');
   const [accAliases, setAccAliases] = useState('');
   const [accLastDigits, setAccLastDigits] = useState('');
   const [accAutoReconcile, setAccAutoReconcile] = useState(true);
@@ -2116,7 +2116,10 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                     >
                       <option value="YAPE">YAPE</option>
                       <option value="PLIN">PLIN</option>
-                      <option value="BANCO">BANCO</option>
+                      <option value="BCP">BCP</option>
+                      <option value="BBVA">BBVA</option>
+                      <option value="INTERBANK">INTERBANK</option>
+                      <option value="SCOTIABANK">SCOTIABANK</option>
                       <option value="OTRO">OTRO</option>
                     </select>
                     <input
