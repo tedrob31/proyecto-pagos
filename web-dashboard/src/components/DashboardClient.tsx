@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Eye,
   LogOut,
+  Pencil,
   Phone,
   Plus,
   RefreshCw,
@@ -119,6 +120,15 @@ function normalizePeruPhone(input: string): string | null {
   return /^9\d{8}$/.test(digits) ? digits : null;
 }
 
+function normalizeCustomerRef(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const phone = normalizePeruPhone(trimmed);
+  if (phone) return phone;
+  const handle = trimmed.match(/^@[a-zA-Z0-9._-]{2,32}$/);
+  return handle ? handle[0] : null;
+}
+
 interface Expense {
   id: string;
   cash_session_id: string | null;
@@ -157,6 +167,8 @@ interface WhatsAppSession {
   qr_data: string | null;
   connected_phone: string | null;
   sync_groups_requested_at: string | null;
+  last_error: string | null;
+  last_error_at: string | null;
   updated_at: string;
 }
 
@@ -229,7 +241,8 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   const [newDeviceName, setNewDeviceName] = useState('');
   const [createdDeviceToken, setCreatedDeviceToken] = useState<string | null>(null);
 
-  // Form cuenta destino
+  // Form cuenta destino (crear o editar)
+  const [editingAccId, setEditingAccId] = useState<string | null>(null);
   const [accLabel, setAccLabel] = useState('');
   const [accWallet, setAccWallet] = useState<'YAPE' | 'PLIN' | 'BANCO' | 'OTRO'>('YAPE');
   const [accAliases, setAccAliases] = useState('');
@@ -297,6 +310,15 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
   const isDeviceOnline = primaryDevice?.last_heartbeat_at
     ? Date.now() - Date.parse(primaryDevice.last_heartbeat_at) < 6 * 60 * 1000
     : false;
+
+  const isWaHealthy =
+    waSession?.status === 'connected' &&
+    Boolean(waSession.updated_at) &&
+    Date.now() - Date.parse(waSession.updated_at) < 5 * 60 * 1000;
+
+  const hasRecentWaError =
+    Boolean(waSession?.last_error && waSession?.last_error_at) &&
+    Date.now() - Date.parse(waSession!.last_error_at!) < 2 * 60 * 60 * 1000;
 
   async function handleLogout() {
     await supabase.auth.signOut();
@@ -480,23 +502,23 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
 
   async function handleEditVoucherPhone(v: Voucher) {
     const raw = window.prompt(
-      'Ingresa el celular del cliente (9 dígitos, ej: 954670291 o +51 954 670 291):',
+      'Ingresa el celular (9 dígitos, ej: 954670291) o usuario (@maria):',
       v.customer_phone || ''
     );
     if (raw === null) return;
     const trimmed = raw.trim();
-    const cleaned = trimmed ? normalizePeruPhone(trimmed) : null;
+    const cleaned = trimmed ? normalizeCustomerRef(trimmed) : null;
     if (trimmed && !cleaned) {
-      setStatusMsg('Número inválido. Ingresa un celular peruano de 9 dígitos (inicia con 9).');
+      setStatusMsg('Formato inválido. Ingresa un celular peruano de 9 dígitos o un usuario tipo @maria.');
       return;
     }
     const { error } = await supabase
       .from('vouchers')
       .update({ customer_phone: cleaned })
       .eq('id', v.id);
-    if (error) setStatusMsg(`Error actualizando celular: ${error.message}`);
+    if (error) setStatusMsg(`Error actualizando referencia: ${error.message}`);
     else {
-      setStatusMsg(cleaned ? `Celular ${cleaned} vinculado al voucher.` : 'Celular removido del voucher.');
+      setStatusMsg(cleaned ? `Cliente ${cleaned} vinculado al voucher.` : 'Referencia removida del voucher.');
       fetchAll();
     }
   }
@@ -506,9 +528,9 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     const amount = Number.parseFloat(mvAmount);
     if (!Number.isFinite(amount) || amount <= 0) return;
 
-    const cleanedPhone = mvPhone.trim() ? normalizePeruPhone(mvPhone.trim()) : null;
+    const cleanedPhone = mvPhone.trim() ? normalizeCustomerRef(mvPhone.trim()) : null;
     if (mvPhone.trim() && !cleanedPhone) {
-      setStatusMsg('El celular ingresado no es un número peruano válido de 9 dígitos.');
+      setStatusMsg('Ingresa un celular peruano válido de 9 dígitos o un usuario tipo @maria.');
       return;
     }
 
@@ -581,6 +603,24 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     }
   }
 
+  function handleStartEditDestAccount(acc: DestinationAccount) {
+    setEditingAccId(acc.id);
+    setAccLabel(acc.label);
+    setAccWallet(acc.wallet_type);
+    setAccAliases(acc.name_aliases.join(', '));
+    setAccLastDigits(acc.phone_last_digits || '');
+    setAccAutoReconcile(acc.auto_reconcile);
+  }
+
+  function handleCancelEditDestAccount() {
+    setEditingAccId(null);
+    setAccLabel('');
+    setAccWallet('YAPE');
+    setAccAliases('');
+    setAccLastDigits('');
+    setAccAutoReconcile(true);
+  }
+
   async function handleAddDestinationAccount(e: React.FormEvent) {
     e.preventDefault();
     const aliases = accAliases
@@ -593,23 +633,24 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     }
 
     const cleanDigits = accLastDigits.replace(/\D/g, '').slice(-4) || null;
-    const { error } = await supabase.from('destination_accounts').insert({
+    const payload = {
       label: accLabel.trim(),
       wallet_type: accWallet,
       name_aliases: aliases,
       phone_last_digits: cleanDigits,
       auto_reconcile: accAutoReconcile,
       is_active: true,
-    });
+    };
+
+    const { error } = editingAccId
+      ? await supabase.from('destination_accounts').update(payload).eq('id', editingAccId)
+      : await supabase.from('destination_accounts').insert(payload);
 
     if (error) {
       setStatusMsg(`Error guardando cuenta destino: ${error.message}`);
     } else {
-      setAccLabel('');
-      setAccAliases('');
-      setAccLastDigits('');
-      setAccAutoReconcile(true);
-      setStatusMsg('Cuenta destino agregada correctamente.');
+      setStatusMsg(editingAccId ? 'Cuenta destino actualizada correctamente.' : 'Cuenta destino agregada correctamente.');
+      handleCancelEditDestAccount();
       fetchAll();
     }
   }
@@ -668,7 +709,9 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
     const cleanPhoneQ = normalizePeruPhone(rawQ) || rawQ.replace(/\D/g, '');
     return (
       (cleanPhoneQ.length >= 4 && (v.customer_phone || '').includes(cleanPhoneQ)) ||
+      (v.customer_phone || '').toLowerCase().includes(rawQ) ||
       (v.sender_name || '').toLowerCase().includes(rawQ) ||
+      (v.destination_name || '').toLowerCase().includes(rawQ) ||
       (v.operation_number || '').toLowerCase().includes(rawQ) ||
       (v.security_code || '').includes(rawQ) ||
       (v.amount !== null && String(v.amount).includes(rawQ))
@@ -781,16 +824,32 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
 
           <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
             <p className="text-xs font-medium text-slate-500">WhatsApp Worker</p>
-            <p className="mt-1 text-lg font-bold text-slate-900">
-              {waSession?.status === 'connected'
+            <p
+              className={`mt-1 text-lg font-bold ${
+                isWaHealthy
+                  ? 'text-emerald-700'
+                  : waSession?.status === 'qr_ready'
+                  ? 'text-amber-600'
+                  : 'text-red-600'
+              }`}
+            >
+              {isWaHealthy
                 ? 'Conectado'
+                : waSession?.status === 'connected'
+                ? 'Sin ping (>5m)'
                 : waSession?.status === 'qr_ready'
                 ? 'QR Listo'
                 : 'Desconectado'}
             </p>
             <p className="mt-1 text-xs text-slate-500">
               {waSession?.connected_phone || 'Configura en pestaña Config'}
+              {waSession?.updated_at ? ` · Ping ${new Date(waSession.updated_at).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}` : ''}
             </p>
+            {hasRecentWaError && (
+              <p className="mt-1 truncate text-[11px] font-medium text-amber-700" title={waSession?.last_error || ''}>
+                ⚠ {waSession?.last_error}
+              </p>
+            )}
           </div>
         </section>
 
@@ -984,7 +1043,7 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                           setVoucherSearch(e.target.value);
                           setVoucherPage(1);
                         }}
-                        placeholder="Buscar por celular (954670291 o +51...), nombre o monto..."
+                        placeholder="Buscar por celular, @usuario, nombre o monto..."
                         className="w-full rounded-xl border border-slate-300 bg-white py-2 pl-9 pr-3.5 text-sm focus:border-purple-500 focus:outline-none"
                       />
                     </div>
@@ -1530,8 +1589,8 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                           className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
                         >
                           <option value="silent">Silencioso (Recomendado)</option>
-                          <option value="react_only">Solo reacciones (✅/⚠️/❌)</option>
-                          <option value="reply">Responder texto</option>
+                          <option value="react_only">Solo reacciones (✅/⏳/🔎/⚠️/❌)</option>
+                          <option value="reply">Responder texto (Conforme / Por revisar)</option>
                         </select>
                       </div>
                     ))}
@@ -1598,12 +1657,23 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                         />
                         Conciliar APK
                       </label>
-                      <button
-                        type="submit"
-                        className="rounded-lg bg-purple-600 px-3 py-2 text-xs font-semibold text-white hover:bg-purple-500"
-                      >
-                        Agregar
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        {editingAccId && (
+                          <button
+                            type="button"
+                            onClick={handleCancelEditDestAccount}
+                            className="rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100"
+                          >
+                            Cancelar
+                          </button>
+                        )}
+                        <button
+                          type="submit"
+                          className="rounded-lg bg-purple-600 px-3 py-2 text-xs font-semibold text-white hover:bg-purple-500"
+                        >
+                          {editingAccId ? 'Guardar' : 'Agregar'}
+                        </button>
+                      </div>
                     </div>
                   </form>
 
@@ -1637,6 +1707,14 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
                             }`}
                           >
                             {acc.auto_reconcile ? 'Principal (Concilia APK)' : 'Secundaria (Solo registro)'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleStartEditDestAccount(acc)}
+                            className="rounded-lg p-1.5 text-slate-400 hover:bg-purple-50 hover:text-purple-700"
+                            title="Editar cuenta"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
                           </button>
                           <button
                             type="button"
@@ -1698,12 +1776,12 @@ export default function DashboardClient({ profile }: { profile: Profile }) {
             <form onSubmit={handleCreateManualVoucher} className="mt-4 space-y-3">
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="text-xs font-medium text-slate-600">Celular Cliente (9 dígitos)</label>
+                  <label className="text-xs font-medium text-slate-600">Celular o @usuario</label>
                   <input
                     type="text"
                     value={mvPhone}
                     onChange={(e) => setMvPhone(e.target.value)}
-                    placeholder="954670291 o +51 954..."
+                    placeholder="954670291 o @maria"
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                   />
                 </div>

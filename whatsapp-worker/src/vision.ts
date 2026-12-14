@@ -36,6 +36,13 @@ Reglas estrictas:
 7. "voucher_datetime": fecha y hora en formato ISO-8601 con zona horaria de Perú (-05:00), ej: "2026-12-10T14:35:00-05:00". Si no se ve clara la fecha/hora, usa null.
 8. "confidence": número entre 0.00 y 1.00 indicando tu confianza en la nitidez y lectura.`;
 
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+const RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 20_000];
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function analyzeVoucherImage(
   imageBuffer: Buffer,
   mimeType: string
@@ -48,33 +55,54 @@ export async function analyzeVoucherImage(
   const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [
-            { text: VOUCHER_PROMPT },
-            {
-              inline_data: {
-                mime_type: mimeType || 'image/jpeg',
-                data: imageBuffer.toString('base64'),
-              },
+  const payload = JSON.stringify({
+    contents: [
+      {
+        parts: [
+          { text: VOUCHER_PROMPT },
+          {
+            inline_data: {
+              mime_type: mimeType || 'image/jpeg',
+              data: imageBuffer.toString('base64'),
             },
-          ],
-        },
-      ],
-      generationConfig: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
+          },
+        ],
       },
-    }),
+    ],
+    generationConfig: {
+      temperature: 0.1,
+      responseMimeType: 'application/json',
+    },
   });
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Error Gemini Vision (${response.status}): ${errText}`);
+  let response: Response | null = null;
+  let lastErrorText = '';
+
+  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        signal: AbortSignal.timeout(25_000),
+      });
+
+      if (response.ok) break;
+
+      lastErrorText = await response.text();
+      if (!RETRYABLE_STATUSES.has(response.status) || attempt === RETRY_DELAYS_MS.length) {
+        throw new Error(`Error Gemini Vision (${response.status}): ${lastErrorText}`);
+      }
+    } catch (err) {
+      if (attempt === RETRY_DELAYS_MS.length) {
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+    }
+    await sleep(RETRY_DELAYS_MS[attempt]);
+  }
+
+  if (!response || !response.ok) {
+    throw new Error(`Error Gemini Vision: ${lastErrorText || 'Sin respuesta tras reintentos'}`);
   }
 
   const data = (await response.json()) as {

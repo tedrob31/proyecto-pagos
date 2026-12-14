@@ -10,8 +10,8 @@ import makeWASocket, {
   type WAMessage,
 } from '@whiskeysockets/baileys';
 import { createClient } from '@supabase/supabase-js';
-import { analyzeVoucherImage } from './vision.js';
-import { extractPeruPhone } from './phone.js';
+import { analyzeVoucherImage, type ExtractedVoucher } from './vision.js';
+import { extractCustomerRef } from './phone.js';
 import { uploadToR2 } from './r2.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
@@ -38,6 +38,34 @@ interface GroupConfig {
 
 let cachedGroups = new Map<string, GroupConfig>();
 let lastGroupsFetch = 0;
+
+// Deduplicacion en memoria para evitar doble disparo de Baileys en segundos
+const seenMessageIds = new Set<string>();
+const recentImageBurst = new Map<string, number>();
+
+function isBurstDuplicate(groupId: string, sha256: string): boolean {
+  const now = Date.now();
+  for (const [k, ts] of recentImageBurst.entries()) {
+    if (now - ts > 30_000) recentImageBurst.delete(k);
+  }
+  const key = `${groupId}:${sha256}`;
+  const prev = recentImageBurst.get(key);
+  if (prev && now - prev <= 30_000) {
+    return true;
+  }
+  recentImageBurst.set(key, now);
+  return false;
+}
+
+async function reportWorkerError(message: string) {
+  await supabase
+    .from('whatsapp_session_state')
+    .update({
+      last_error: message.slice(0, 300),
+      last_error_at: new Date().toISOString(),
+    })
+    .eq('id', 'default');
+}
 
 async function getGroupConfig(groupJid: string): Promise<GroupConfig | null> {
   const now = Date.now();
@@ -145,6 +173,7 @@ async function startWhatsAppWorker() {
   });
 
   let syncPollTimer: NodeJS.Timeout | null = null;
+  let heartbeatTimer: NodeJS.Timeout | null = null;
 
   sock.ev.on('creds.update', saveCreds);
 
@@ -179,12 +208,28 @@ async function startWhatsAppWorker() {
           await syncGroups(sock);
         }
       }, 6_000);
+      // Heartbeat cada 2 minutos para verificar salud en el panel web
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      heartbeatTimer = setInterval(async () => {
+        await supabase
+          .from('whatsapp_session_state')
+          .update({
+            status: 'connected',
+            connected_phone: phone,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', 'default');
+      }, 120_000);
     }
 
     if (connection === 'close') {
       if (syncPollTimer) {
         clearInterval(syncPollTimer);
         syncPollTimer = null;
+      }
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
       }
       const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
@@ -207,19 +252,26 @@ async function startWhatsAppWorker() {
         const waMessageId = msg.key.id;
         if (!remoteJid || !waMessageId || !remoteJid.endsWith('@g.us')) continue;
 
+        if (seenMessageIds.has(waMessageId)) continue;
+        seenMessageIds.add(waMessageId);
+        if (seenMessageIds.size > 2000) {
+          const first = seenMessageIds.values().next().value;
+          if (first) seenMessageIds.delete(first);
+        }
+
         const groupCfg = await getGroupConfig(remoteJid);
         if (!groupCfg || !groupCfg.is_active) continue;
 
         const senderPhone = (msg.key.participant || '').split('@')[0] || null;
         const imageMsg = unwrapImageMessage(msg);
 
-        // Si es mensaje de texto separado (despues de la foto o respondiendo a la foto) con celular de 9 digitos
+        // Si es mensaje de texto separado (despues de la foto o respondiendo a la foto) con celular o @usuario
         if (!imageMsg) {
           const textInfo = unwrapTextMessage(msg);
           if (!textInfo) continue;
 
-          const detectedPhone = extractPeruPhone(textInfo.text);
-          if (!detectedPhone) continue;
+          const detectedRef = extractCustomerRef(textInfo.text);
+          if (!detectedRef) continue;
 
           let updatedVoucherId: string | null = null;
 
@@ -227,7 +279,7 @@ async function startWhatsAppWorker() {
           if (textInfo.quotedStanzaId) {
             const { data: updated } = await supabase
               .from('vouchers')
-              .update({ customer_phone: detectedPhone })
+              .update({ customer_phone: detectedRef })
               .eq('wa_message_id', textInfo.quotedStanzaId)
               .select('id')
               .maybeSingle();
@@ -255,7 +307,7 @@ async function startWhatsAppWorker() {
             if (recentVoucher?.id) {
               await supabase
                 .from('vouchers')
-                .update({ customer_phone: detectedPhone })
+                .update({ customer_phone: detectedRef })
                 .eq('id', recentVoucher.id);
               updatedVoucherId = recentVoucher.id;
             }
@@ -263,17 +315,17 @@ async function startWhatsAppWorker() {
 
           if (updatedVoucherId) {
             logger.info(
-              { group: groupCfg.name, voucherId: updatedVoucherId, customerPhone: detectedPhone },
-              'Celular de cliente vinculado al voucher reciente'
+              { group: groupCfg.name, voucherId: updatedVoucherId, customerRef: detectedRef },
+              'Referencia de cliente (celular/@usuario) vinculada al voucher reciente'
             );
           }
           continue;
         }
 
         const rawCaption = imageMsg.caption?.trim() || null;
-        const customerPhone = extractPeruPhone(rawCaption);
+        const customerRef = extractCustomerRef(rawCaption);
 
-        logger.info({ group: groupCfg.name, waMessageId, customerPhone }, 'Imagen detectada en grupo autorizado');
+        logger.info({ group: groupCfg.name, waMessageId, customerRef }, 'Imagen detectada en grupo autorizado');
 
         const buffer = (await downloadMediaMessage(
           msg,
@@ -284,19 +336,44 @@ async function startWhatsAppWorker() {
 
         const mimeType = imageMsg.mimetype || 'image/jpeg';
         const ext = mimeType.includes('png') ? 'png' : mimeType.includes('webp') ? 'webp' : 'jpg';
-        const dateFolder = new Date().toISOString().slice(0, 10);
+        const dateFolder = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'America/Lima',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).format(new Date());
         const r2Prefix = (process.env.R2_PREFIX || 'yape-pago').trim().replace(/^\/+|\/+$/g, '');
         const imagePath = `${r2Prefix}/vouchers/${dateFolder}/${waMessageId}.${ext}`;
         const imageSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+
+        // Evitar duplicados en rafaga (< 30s) por re-entregas de Baileys/WhatsApp
+        if (isBurstDuplicate(groupCfg.id, imageSha256)) {
+          logger.info({ group: groupCfg.name, waMessageId }, 'Imagen ignorada por duplicado en ráfaga (<30s)');
+          continue;
+        }
 
         try {
           await uploadToR2(imagePath, buffer, mimeType);
         } catch (uploadErr) {
           logger.error({ uploadErr }, 'Error subiendo voucher a Cloudflare R2');
+          await reportWorkerError(`Error subiendo a R2: ${uploadErr instanceof Error ? uploadErr.message : String(uploadErr)}`);
           continue;
         }
 
-        const { parsed, raw } = await analyzeVoucherImage(buffer, mimeType);
+        let parsed: ExtractedVoucher | null = null;
+        let raw: unknown = null;
+        let aiFallbackNote: string | null = null;
+
+        try {
+          const result = await analyzeVoucherImage(buffer, mimeType);
+          parsed = result.parsed;
+          raw = result.raw;
+        } catch (aiErr) {
+          const errMsg = aiErr instanceof Error ? aiErr.message : String(aiErr);
+          logger.error({ err: aiErr }, 'Gemini Vision falló tras reintentos — guardando voucher para revisión manual');
+          await reportWorkerError(`Gemini Vision falló (guardado en Revisar): ${errMsg}`);
+          aiFallbackNote = 'Error temporal IA (503/timeout) — revisar foto y conciliar manualmente';
+        }
 
         const { data: inserted, error: insertErr } = await supabase
           .from('vouchers')
@@ -305,21 +382,22 @@ async function startWhatsAppWorker() {
             wa_message_id: waMessageId,
             wa_sender_phone: senderPhone,
             wa_sender_name: msg.pushName || null,
-            customer_phone: customerPhone,
+            customer_phone: customerRef,
             raw_caption: rawCaption,
             image_path: imagePath,
             image_sha256: imageSha256,
-            is_voucher: parsed.is_voucher,
-            origin_wallet: parsed.origin_wallet,
-            amount: parsed.amount,
-            sender_name: parsed.sender_name,
-            destination_name: parsed.destination_name,
-            destination_phone_last4: parsed.destination_phone_last4,
-            operation_number: parsed.operation_number,
-            security_code: parsed.security_code,
-            voucher_datetime: parsed.voucher_datetime,
-            ai_confidence: parsed.confidence,
+            is_voucher: parsed ? parsed.is_voucher : true,
+            origin_wallet: parsed?.origin_wallet ?? null,
+            amount: parsed?.amount ?? null,
+            sender_name: parsed?.sender_name ?? null,
+            destination_name: parsed?.destination_name ?? null,
+            destination_phone_last4: parsed?.destination_phone_last4 ?? null,
+            operation_number: parsed?.operation_number ?? null,
+            security_code: parsed?.security_code ?? null,
+            voucher_datetime: parsed?.voucher_datetime ?? null,
+            ai_confidence: parsed ? parsed.confidence : 0,
             raw_ai_json: raw,
+            notes: aiFallbackNote,
           })
           .select('id')
           .single();
@@ -341,14 +419,15 @@ async function startWhatsAppWorker() {
 
         const finalStatus = (reconcileResult as { status?: string } | null)?.status || 'not_found';
         logger.info(
-          { voucherId: inserted.id, amount: parsed.amount, status: finalStatus },
+          { voucherId: inserted.id, amount: parsed?.amount ?? null, status: finalStatus },
           'Voucher procesado y conciliado'
         );
 
-        // Respuesta opcional controlada por configuracion (silent por defecto para evitar bloqueos de Meta)
+        // Respuesta opcional controlada por configuracion (silent por defecto)
         if (groupCfg.bot_mode === 'react_only' && finalStatus !== 'discarded') {
           const emojiMap: Record<string, string> = {
             matched: '✅',
+            external_account: '⏳',
             duplicate: '⚠️',
             needs_review: '🔎',
             not_found: '❌',
@@ -358,11 +437,13 @@ async function startWhatsAppWorker() {
             await sock.sendMessage(remoteJid, { react: { text: emoji, key: msg.key } });
           }
         } else if (groupCfg.bot_mode === 'reply' && finalStatus !== 'discarded') {
+          const amtText = parsed?.amount != null ? `S/ ${parsed.amount.toFixed(2)}` : '';
           const replyMap: Record<string, string> = {
-            matched: `✅ Pago validado: S/ ${parsed.amount?.toFixed(2) ?? '0.00'}${parsed.sender_name ? ` (${parsed.sender_name})` : ''}`,
-            duplicate: `⚠️ Atención: este comprobante ya fue registrado anteriormente.`,
-            needs_review: `🔎 Pago en revisión manual: S/ ${parsed.amount?.toFixed(2) ?? '0.00'}`,
-            not_found: `❌ No se encontró aún un Yape recibido por S/ ${parsed.amount?.toFixed(2) ?? '0.00'}.`,
+            matched: `✅ Conforme${amtText ? ` — ${amtText}` : ''}`,
+            external_account: `⏳ Por revisar (otra cuenta)${amtText ? ` — ${amtText}` : ''}`,
+            duplicate: `⚠️ Duplicado — Este comprobante ya fue registrado anteriormente.`,
+            needs_review: `🔎 Por revisar${amtText ? ` — ${amtText}` : ''}`,
+            not_found: `❌ No encontrado aún en Yape${amtText ? ` — ${amtText}` : ''}`,
           };
           const replyText = replyMap[finalStatus];
           if (replyText) {
