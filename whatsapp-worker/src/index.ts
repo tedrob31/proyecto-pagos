@@ -47,21 +47,19 @@ const recentImageBurst = new Map<string, number>();
 // mientras Gemini Vision todavia esta procesando la imagen (evita condicion de carrera)
 const pendingRefsByGroupSender = new Map<string, { ref: string; ts: number }>();
 
-function storePendingRef(groupId: string, senderPhone: string | null, ref: string) {
+function storePendingRef(groupId: string, ref: string) {
   const now = Date.now();
   for (const [k, v] of pendingRefsByGroupSender.entries()) {
     if (now - v.ts > 120_000) pendingRefsByGroupSender.delete(k);
   }
-  const key = `${groupId}:${senderPhone || 'any'}`;
-  pendingRefsByGroupSender.set(key, { ref, ts: now });
+  pendingRefsByGroupSender.set(groupId, { ref, ts: now });
 }
 
-function consumePendingRef(groupId: string, senderPhone: string | null): string | null {
+function consumePendingRef(groupId: string): string | null {
   const now = Date.now();
-  const key = `${groupId}:${senderPhone || 'any'}`;
-  const entry = pendingRefsByGroupSender.get(key);
+  const entry = pendingRefsByGroupSender.get(groupId);
   if (!entry) return null;
-  pendingRefsByGroupSender.delete(key);
+  pendingRefsByGroupSender.delete(groupId);
   return now - entry.ts <= 120_000 ? entry.ref : null;
 }
 
@@ -311,7 +309,7 @@ async function startWhatsAppWorker() {
           // 2. Si lo envio justo despues (ultimos 5 minutos) sin citar en el mismo grupo
           if (!updatedVoucherId) {
             const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
-            let query = supabase
+            const { data: recentVoucher } = await supabase
               .from('vouchers')
               .select('id')
               .eq('group_id', groupCfg.id)
@@ -319,13 +317,9 @@ async function startWhatsAppWorker() {
               .neq('status', 'discarded')
               .gte('created_at', fiveMinAgo)
               .order('created_at', { ascending: false })
-              .limit(1);
+              .limit(1)
+              .maybeSingle();
 
-            if (senderPhone) {
-              query = query.eq('wa_sender_phone', senderPhone);
-            }
-
-            const { data: recentVoucher } = await query.maybeSingle();
             if (recentVoucher?.id) {
               await supabase
                 .from('vouchers')
@@ -343,7 +337,7 @@ async function startWhatsAppWorker() {
           } else {
             // La foto anterior probablemente sigue procesandose en Gemini Vision:
             // guardamos el celular/@usuario en memoria para pegarlo apenas termine el analisis
-            storePendingRef(groupCfg.id, senderPhone, detectedRef);
+            storePendingRef(groupCfg.id, detectedRef);
             logger.info(
               { group: groupCfg.name, customerRef: detectedRef },
               'Referencia guardada en espera del voucher en procesamiento'
@@ -407,7 +401,7 @@ async function startWhatsAppWorker() {
 
         // Si el celular/@usuario llego en un mensaje separado mientras Gemini analizaba la foto, asociarlo ahora
         if (!customerRef) {
-          customerRef = consumePendingRef(groupCfg.id, senderPhone);
+          customerRef = consumePendingRef(groupCfg.id);
         }
 
         const { data: inserted, error: insertErr } = await supabase

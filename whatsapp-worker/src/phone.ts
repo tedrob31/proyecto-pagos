@@ -31,6 +31,6 @@ export function extractCustomerRef(text: string | null | undefined): string | nu
   const phone = extractPeruPhone(cleaned);
   if (phone) return phone;
 
-  const handleMatch = cleaned.match(/(?:^|[\s(])(@[a-zA-Z0-9._-]{2,32})(?=$|[\s),.;:!?])/);
+  const handleMatch = cleaned.match(/(?:^|[\s(])(@[a-zA-Z0-9._-]{2,40})/);
   return handleMatch ? handleMatch[1] : null;
 }
