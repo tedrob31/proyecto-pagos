@@ -43,6 +43,28 @@ let lastGroupsFetch = 0;
 const seenMessageIds = new Set<string>();
 const recentImageBurst = new Map<string, number>();
 
+// Cola temporal de referencias (@usuario o celular) que llegan 1-5s despues de la foto
+// mientras Gemini Vision todavia esta procesando la imagen (evita condicion de carrera)
+const pendingRefsByGroupSender = new Map<string, { ref: string; ts: number }>();
+
+function storePendingRef(groupId: string, senderPhone: string | null, ref: string) {
+  const now = Date.now();
+  for (const [k, v] of pendingRefsByGroupSender.entries()) {
+    if (now - v.ts > 120_000) pendingRefsByGroupSender.delete(k);
+  }
+  const key = `${groupId}:${senderPhone || 'any'}`;
+  pendingRefsByGroupSender.set(key, { ref, ts: now });
+}
+
+function consumePendingRef(groupId: string, senderPhone: string | null): string | null {
+  const now = Date.now();
+  const key = `${groupId}:${senderPhone || 'any'}`;
+  const entry = pendingRefsByGroupSender.get(key);
+  if (!entry) return null;
+  pendingRefsByGroupSender.delete(key);
+  return now - entry.ts <= 120_000 ? entry.ref : null;
+}
+
 function isBurstDuplicate(groupId: string, sha256: string): boolean {
   const now = Date.now();
   for (const [k, ts] of recentImageBurst.entries()) {
@@ -318,12 +340,20 @@ async function startWhatsAppWorker() {
               { group: groupCfg.name, voucherId: updatedVoucherId, customerRef: detectedRef },
               'Referencia de cliente (celular/@usuario) vinculada al voucher reciente'
             );
+          } else {
+            // La foto anterior probablemente sigue procesandose en Gemini Vision:
+            // guardamos el celular/@usuario en memoria para pegarlo apenas termine el analisis
+            storePendingRef(groupCfg.id, senderPhone, detectedRef);
+            logger.info(
+              { group: groupCfg.name, customerRef: detectedRef },
+              'Referencia guardada en espera del voucher en procesamiento'
+            );
           }
           continue;
         }
 
         const rawCaption = imageMsg.caption?.trim() || null;
-        const customerRef = extractCustomerRef(rawCaption);
+        let customerRef = extractCustomerRef(rawCaption);
 
         logger.info({ group: groupCfg.name, waMessageId, customerRef }, 'Imagen detectada en grupo autorizado');
 
@@ -373,6 +403,11 @@ async function startWhatsAppWorker() {
           logger.error({ err: aiErr }, 'Gemini Vision falló tras reintentos — guardando voucher para revisión manual');
           await reportWorkerError(`Gemini Vision falló (guardado en Revisar): ${errMsg}`);
           aiFallbackNote = 'Error temporal IA (503/timeout) — revisar foto y conciliar manualmente';
+        }
+
+        // Si el celular/@usuario llego en un mensaje separado mientras Gemini analizaba la foto, asociarlo ahora
+        if (!customerRef) {
+          customerRef = consumePendingRef(groupCfg.id, senderPhone);
         }
 
         const { data: inserted, error: insertErr } = await supabase
