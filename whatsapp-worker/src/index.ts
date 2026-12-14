@@ -180,6 +180,34 @@ async function syncGroups(sock: ReturnType<typeof makeWASocket>) {
   }
 }
 
+// Evitar que rechazos internos de Baileys (ej. sendRetryRequest bad-request 400) tumben el contenedor
+process.on('unhandledRejection', (reason) => {
+  logger.warn({ err: reason }, 'UnhandledRejection capturado (Baileys interno) — el worker sigue activo');
+});
+
+process.on('uncaughtException', (err) => {
+  logger.error({ err }, 'UncaughtException capturado — el worker sigue activo');
+});
+
+// Cache simple en memoria para limitar reintentos de descifrado de Baileys (evita bucles MessageCounterError)
+const retryStore = new Map<string, unknown>();
+const msgRetryCounterCache = {
+  get: <T>(key: string): T | undefined => retryStore.get(key) as T | undefined,
+  set: <T>(key: string, value: T): void => {
+    retryStore.set(key, value);
+    if (retryStore.size > 1000) {
+      const firstKey = retryStore.keys().next().value;
+      if (firstKey) retryStore.delete(firstKey);
+    }
+  },
+  del: (key: string): void => {
+    retryStore.delete(key);
+  },
+  flushAll: (): void => {
+    retryStore.clear();
+  },
+};
+
 async function startWhatsAppWorker() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
@@ -190,6 +218,10 @@ async function startWhatsAppWorker() {
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
     browser: ['YapeControl', 'Chrome', '1.0.0'],
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+    msgRetryCounterCache,
+    shouldIgnoreJid: (jid) => jid === 'status@broadcast' || jid.endsWith('@newsletter'),
   });
 
   let syncPollTimer: NodeJS.Timeout | null = null;
