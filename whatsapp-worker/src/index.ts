@@ -1,11 +1,14 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import pino from 'pino';
 import { Boom } from '@hapi/boom';
 import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore,
   useMultiFileAuthState,
   type WAMessage,
 } from '@whiskeysockets/baileys';
@@ -208,14 +211,48 @@ const msgRetryCounterCache = {
   },
 };
 
+// Auto-curacion de Bad MAC: si libsignal reporta Bad MAC repetido para un dispositivo (ej. 64979365568688.2),
+// borra SOLO ese archivo session-<id>.json corrupto para que WhatsApp renegocie la llave automaticamente sin pedir QR
+const badMacCooldown = new Map<string, number>();
+const origConsoleError = console.error.bind(console);
+console.error = (...args: unknown[]) => {
+  origConsoleError(...args);
+  try {
+    const joined = args.map((a) => (a instanceof Error ? `${a.message}\n${a.stack}` : String(a))).join(' ');
+    if (joined.includes('Bad MAC') || joined.includes('MessageCounterError')) {
+      const m = joined.match(/\b(\d{10,20}\.\d+)\b/);
+      if (m) {
+        const deviceSessionId = m[1];
+        const now = Date.now();
+        const last = badMacCooldown.get(deviceSessionId) || 0;
+        if (now - last > 60_000) {
+          badMacCooldown.set(deviceSessionId, now);
+          const sessionFile = path.join(AUTH_DIR, `session-${deviceSessionId}.json`);
+          fs.unlink(sessionFile)
+            .then(() => {
+              logger.warn({ deviceSessionId }, 'Auto-curación: sesión Signal corrupta (Bad MAC) eliminada para renegociar');
+            })
+            .catch(() => {});
+        }
+      }
+    }
+  } catch {
+    // Nunca romper console.error
+  }
+};
+
 async function startWhatsAppWorker() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
+  const silentLogger = pino({ level: 'silent' });
 
   const sock = makeWASocket({
     version,
-    auth: state,
-    logger: pino({ level: 'silent' }),
+    auth: {
+      creds: state.creds,
+      keys: makeCacheableSignalKeyStore(state.keys, silentLogger),
+    },
+    logger: silentLogger,
     printQRInTerminal: false,
     browser: ['YapeControl', 'Chrome', '1.0.0'],
     syncFullHistory: false,
