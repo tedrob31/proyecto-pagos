@@ -12,7 +12,7 @@
     "@aws-sdk/client-s3": "^3.726.0",
     "@hapi/boom": "^10.0.1",
     "@supabase/supabase-js": "^2.49.1",
-    "@whiskeysockets/baileys": "^6.7.16",
+    "@whiskeysockets/baileys": "^7.2.4",
     "dotenv": "^16.4.7",
     "pino": "^9.6.0"
   },
