@@ -50,6 +50,19 @@ const recentImageBurst = new Map<string, number>();
 // mientras Gemini Vision todavia esta procesando la imagen (evita condicion de carrera)
 const pendingRefsByGroupSender = new Map<string, { ref: string; ts: number }>();
 
+// Cola temporal (5 minutos) para vouchers `not_found`:
+// primero reacciona ⏳; si llega el pago Yape en <=5 min cambia a ✅, si vence el tiempo cambia a ❌
+interface PendingNotFoundEntry {
+  voucherId: string;
+  remoteJid: string;
+  msgKey: WAMessage['key'];
+  botMode: GroupConfig['bot_mode'];
+  amount: number | null;
+  expiresAt: number;
+}
+const pendingNotFoundMap = new Map<string, PendingNotFoundEntry>();
+const NOT_FOUND_WAIT_MS = 5 * 60 * 1000;
+
 function storePendingRef(groupId: string, ref: string) {
   const now = Date.now();
   for (const [k, v] of pendingRefsByGroupSender.entries()) {
@@ -263,6 +276,7 @@ async function startWhatsAppWorker() {
 
   let syncPollTimer: NodeJS.Timeout | null = null;
   let heartbeatTimer: NodeJS.Timeout | null = null;
+  let pendingCheckTimer: NodeJS.Timeout | null = null;
 
   sock.ev.on('creds.update', saveCreds);
 
@@ -309,6 +323,54 @@ async function startWhatsAppWorker() {
           })
           .eq('id', 'default');
       }, 120_000);
+
+      // Revision cada 10s de vouchers `not_found` en ventana de espera de 5 minutos (⏳ -> ✅ o ❌)
+      if (pendingCheckTimer) clearInterval(pendingCheckTimer);
+      pendingCheckTimer = setInterval(async () => {
+        if (pendingNotFoundMap.size === 0) return;
+        const ids = Array.from(pendingNotFoundMap.keys());
+        const { data: rows } = await supabase
+          .from('vouchers')
+          .select('id, status')
+          .in('id', ids);
+
+        const statusById = new Map<string, string>();
+        (rows || []).forEach((r) => statusById.set(r.id, r.status));
+        const now = Date.now();
+
+        for (const [id, entry] of pendingNotFoundMap.entries()) {
+          const currentStatus = statusById.get(id);
+          if (currentStatus === 'matched') {
+            pendingNotFoundMap.delete(id);
+            try {
+              if (entry.botMode === 'react_only') {
+                await sock.sendMessage(entry.remoteJid, { react: { text: '✅', key: entry.msgKey } });
+              } else if (entry.botMode === 'reply') {
+                const amtText = entry.amount != null ? ` — S/ ${entry.amount.toFixed(2)}` : '';
+                await sock.sendMessage(entry.remoteJid, { text: `✅ Conforme${amtText}` });
+              }
+              logger.info({ voucherId: id }, 'Voucher not_found conciliado dentro de los 5 min — reacción actualizada a ✅');
+            } catch (err) {
+              logger.warn({ err, voucherId: id }, 'No se pudo actualizar reacción a ✅');
+            }
+          } else if (currentStatus && currentStatus !== 'not_found') {
+            pendingNotFoundMap.delete(id);
+          } else if (now >= entry.expiresAt) {
+            pendingNotFoundMap.delete(id);
+            try {
+              if (entry.botMode === 'react_only') {
+                await sock.sendMessage(entry.remoteJid, { react: { text: '❌', key: entry.msgKey } });
+              } else if (entry.botMode === 'reply') {
+                const amtText = entry.amount != null ? ` — S/ ${entry.amount.toFixed(2)}` : '';
+                await sock.sendMessage(entry.remoteJid, { text: `❌ No encontrado aún en Yape${amtText}` });
+              }
+              logger.info({ voucherId: id }, 'Ventana de 5 min vencida sin pago Yape — reacción cambiada a ❌');
+            } catch (err) {
+              logger.warn({ err, voucherId: id }, 'No se pudo actualizar reacción a ❌ tras 5 min');
+            }
+          }
+        }
+      }, 10_000);
     }
 
     if (connection === 'close') {
@@ -319,6 +381,10 @@ async function startWhatsAppWorker() {
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
+      }
+      if (pendingCheckTimer) {
+        clearInterval(pendingCheckTimer);
+        pendingCheckTimer = null;
       }
       const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
@@ -523,29 +589,51 @@ async function startWhatsAppWorker() {
 
         // Respuesta opcional controlada por configuracion (silent por defecto)
         if (groupCfg.bot_mode === 'react_only' && finalStatus !== 'discarded') {
-          const emojiMap: Record<string, string> = {
-            matched: '✅',
-            external_account: '⏳',
-            duplicate: '⚠️',
-            needs_review: '🔎',
-            not_found: '❌',
-          };
-          const emoji = emojiMap[finalStatus];
-          if (emoji) {
-            await sock.sendMessage(remoteJid, { react: { text: emoji, key: msg.key } });
+          if (finalStatus === 'not_found') {
+            // Reaccion inicial ⏳ durante 5 min; si llega el Yape cambia a ✅, si vence cambia a ❌
+            await sock.sendMessage(remoteJid, { react: { text: '⏳', key: msg.key } });
+            pendingNotFoundMap.set(inserted.id, {
+              voucherId: inserted.id,
+              remoteJid,
+              msgKey: msg.key,
+              botMode: 'react_only',
+              amount: parsed?.amount ?? null,
+              expiresAt: Date.now() + NOT_FOUND_WAIT_MS,
+            });
+          } else {
+            const emojiMap: Record<string, string> = {
+              matched: '✅',
+              external_account: '⏳',
+              duplicate: '⚠️',
+              needs_review: '🔎',
+            };
+            const emoji = emojiMap[finalStatus];
+            if (emoji) {
+              await sock.sendMessage(remoteJid, { react: { text: emoji, key: msg.key } });
+            }
           }
         } else if (groupCfg.bot_mode === 'reply' && finalStatus !== 'discarded') {
-          const amtText = parsed?.amount != null ? `S/ ${parsed.amount.toFixed(2)}` : '';
-          const replyMap: Record<string, string> = {
-            matched: `✅ Conforme${amtText ? ` — ${amtText}` : ''}`,
-            external_account: `⏳ Por revisar (otra cuenta)${amtText ? ` — ${amtText}` : ''}`,
-            duplicate: `⚠️ Duplicado — Este comprobante ya fue registrado anteriormente.`,
-            needs_review: `🔎 Por revisar${amtText ? ` — ${amtText}` : ''}`,
-            not_found: `❌ No encontrado aún en Yape${amtText ? ` — ${amtText}` : ''}`,
-          };
-          const replyText = replyMap[finalStatus];
-          if (replyText) {
-            await sock.sendMessage(remoteJid, { text: replyText }, { quoted: msg });
+          if (finalStatus === 'not_found') {
+            pendingNotFoundMap.set(inserted.id, {
+              voucherId: inserted.id,
+              remoteJid,
+              msgKey: msg.key,
+              botMode: 'reply',
+              amount: parsed?.amount ?? null,
+              expiresAt: Date.now() + NOT_FOUND_WAIT_MS,
+            });
+          } else {
+            const amtText = parsed?.amount != null ? `S/ ${parsed.amount.toFixed(2)}` : '';
+            const replyMap: Record<string, string> = {
+              matched: `✅ Conforme${amtText ? ` — ${amtText}` : ''}`,
+              external_account: `⏳ Por revisar (otra cuenta)${amtText ? ` — ${amtText}` : ''}`,
+              duplicate: `⚠️ Duplicado — Este comprobante ya fue registrado anteriormente.`,
+              needs_review: `🔎 Por revisar${amtText ? ` — ${amtText}` : ''}`,
+            };
+            const replyText = replyMap[finalStatus];
+            if (replyText) {
+              await sock.sendMessage(remoteJid, { text: replyText }, { quoted: msg });
+            }
           }
         }
       } catch (err) {
