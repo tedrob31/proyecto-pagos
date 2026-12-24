@@ -43,8 +43,32 @@ let cachedGroups = new Map<string, GroupConfig>();
 let lastGroupsFetch = 0;
 
 // Deduplicacion en memoria para evitar doble disparo de Baileys en segundos
+// (incluye fotos HD de WhatsApp que llegan como 2 eventos: version normal + version HD 5MB)
 const seenMessageIds = new Set<string>();
 const recentImageBurst = new Map<string, number>();
+const recentVoucherContentBurst = new Map<string, number>();
+
+function isContentBurstDuplicate(groupId: string, parsed: ExtractedVoucher | null): boolean {
+  if (!parsed || !parsed.amount) return false;
+  const fingerprint = parsed.operation_number
+    ? `op:${parsed.origin_wallet || ''}:${parsed.operation_number}:${parsed.amount}`
+    : parsed.security_code
+    ? `code:${parsed.security_code}:${parsed.amount}`
+    : null;
+  if (!fingerprint) return false;
+
+  const now = Date.now();
+  for (const [k, ts] of recentVoucherContentBurst.entries()) {
+    if (now - ts > 45_000) recentVoucherContentBurst.delete(k);
+  }
+  const key = `${groupId}:${fingerprint}`;
+  const prev = recentVoucherContentBurst.get(key);
+  if (prev && now - prev <= 45_000) {
+    return true;
+  }
+  recentVoucherContentBurst.set(key, now);
+  return false;
+}
 
 // Cola temporal de referencias (@usuario o celular) que llegan 1-5s despues de la foto
 // mientras Gemini Vision todavia esta procesando la imagen (evita condicion de carrera)
@@ -532,6 +556,15 @@ async function startWhatsAppWorker() {
           logger.error({ err: aiErr }, 'Gemini Vision falló tras reintentos — guardando voucher para revisión manual');
           await reportWorkerError(`Gemini Vision falló (guardado en Revisar): ${errMsg}`);
           aiFallbackNote = 'Error temporal IA (503/timeout) — revisar foto y conciliar manualmente';
+        }
+
+        // Evitar duplicado tecnico de foto HD WhatsApp (llega version normal + HD con distinto sha256 en <45s)
+        if (isContentBurstDuplicate(groupCfg.id, parsed)) {
+          logger.info(
+            { group: groupCfg.name, waMessageId, amount: parsed?.amount, op: parsed?.operation_number },
+            'Foto HD / re-entrega duplicada ignorada (<45s) — no se registra ni reacciona ⚠️'
+          );
+          continue;
         }
 
         // Si el celular/@usuario llego en un mensaje separado mientras Gemini analizaba la foto, asociarlo ahora
