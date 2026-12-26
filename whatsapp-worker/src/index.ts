@@ -155,18 +155,37 @@ async function updateSessionState(
   });
 }
 
-function unwrapImageMessage(msg: WAMessage) {
-  const m = msg.message;
+function unwrapInnerMessage(raw: WAMessage['message'] | null | undefined, depth = 0): WAMessage['message'] | null {
+  if (!raw || depth > 5) return null;
+  if (raw.ephemeralMessage?.message) return unwrapInnerMessage(raw.ephemeralMessage.message, depth + 1);
+  if (raw.viewOnceMessage?.message) return unwrapInnerMessage(raw.viewOnceMessage.message, depth + 1);
+  if (raw.viewOnceMessageV2?.message) return unwrapInnerMessage(raw.viewOnceMessageV2.message, depth + 1);
+  if (raw.viewOnceMessageV2Extension?.message) return unwrapInnerMessage(raw.viewOnceMessageV2Extension.message, depth + 1);
+  if (raw.documentWithCaptionMessage?.message) return unwrapInnerMessage(raw.documentWithCaptionMessage.message, depth + 1);
+  if (raw.editedMessage?.message) return unwrapInnerMessage(raw.editedMessage.message, depth + 1);
+  if (raw.deviceSentMessage?.message) return unwrapInnerMessage(raw.deviceSentMessage.message, depth + 1);
+  if (raw.associatedChildMessage?.message) return unwrapInnerMessage(raw.associatedChildMessage.message, depth + 1);
+  return raw;
+}
+
+function unwrapImageMessage(msg: WAMessage): { mimetype?: string | null; caption?: string | null } | null {
+  const m = unwrapInnerMessage(msg.message);
   if (!m) return null;
   if (m.imageMessage) return m.imageMessage;
-  if (m.ephemeralMessage?.message?.imageMessage) return m.ephemeralMessage.message.imageMessage;
-  if (m.viewOnceMessage?.message?.imageMessage) return m.viewOnceMessage.message.imageMessage;
-  if (m.viewOnceMessageV2?.message?.imageMessage) return m.viewOnceMessageV2.message.imageMessage;
+  if (m.documentMessage) {
+    const mime = (m.documentMessage.mimetype || '').toLowerCase();
+    if (mime.startsWith('image/') || mime === 'application/pdf') {
+      return {
+        mimetype: m.documentMessage.mimetype,
+        caption: m.documentMessage.caption || m.documentMessage.title || null,
+      };
+    }
+  }
   return null;
 }
 
 function unwrapTextMessage(msg: WAMessage): { text: string; quotedStanzaId: string | null } | null {
-  const raw = msg.message?.ephemeralMessage?.message || msg.message;
+  const raw = unwrapInnerMessage(msg.message);
   if (!raw) return null;
   if (raw.conversation) {
     return { text: raw.conversation, quotedStanzaId: null };
@@ -447,7 +466,13 @@ async function startWhatsAppWorker() {
         // Si es mensaje de texto separado (despues de la foto o respondiendo a la foto) con celular o @usuario
         if (!imageMsg) {
           const textInfo = unwrapTextMessage(msg);
-          if (!textInfo) continue;
+          if (!textInfo) {
+            const keys = msg.message ? Object.keys(msg.message).filter((k) => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage') : [];
+            if (keys.length > 0 && !keys.includes('reactionMessage') && !keys.includes('protocolMessage')) {
+              logger.info({ group: groupCfg.name, waMessageId, keys }, 'Mensaje sin imagen/texto en grupo autorizado');
+            }
+            continue;
+          }
 
           const detectedRef = extractCustomerRef(textInfo.text);
           if (!detectedRef) continue;
@@ -518,7 +543,13 @@ async function startWhatsAppWorker() {
         )) as Buffer;
 
         const mimeType = imageMsg.mimetype || 'image/jpeg';
-        const ext = mimeType.includes('png') ? 'png' : mimeType.includes('webp') ? 'webp' : 'jpg';
+        const ext = mimeType.includes('pdf')
+          ? 'pdf'
+          : mimeType.includes('png')
+          ? 'png'
+          : mimeType.includes('webp')
+          ? 'webp'
+          : 'jpg';
         const dateFolder = new Intl.DateTimeFormat('en-CA', {
           timeZone: 'America/Lima',
           year: 'numeric',
